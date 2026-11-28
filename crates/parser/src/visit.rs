@@ -2,18 +2,14 @@ use crate::{
     IndexKind, ParseLimitKind, ParserOptions, Result, TypeKind,
     conversion::{FunctionLoweringContext, convert_heap_type, value_lane},
     emitter::{Emitter, LabelId},
-    macros::{error_message, visit::*},
+    macros::visit::*,
 };
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, btree_map::Entry},
     vec::Vec,
 };
-use tinywasm_types::{
-    AtomicWaitOp, BinOp, BinOp128, CmpOp, ExceptionHandler, Global, Import, ImportKind, Instruction, MemoryOperand,
-    MemoryType, Operand64, Operand64Idx, Operand128, Operand128Idx, StorageType, TableDefinition, TagType, TypeSection,
-    ValueCounts, ValueLane, WasmFunctionData,
-};
+use tinywasm_types::*;
 use wasmparser::{FunctionBody, OperatorsReader, OperatorsReaderAllocations, VisitSimdOperator};
 
 #[cfg(feature = "validate")]
@@ -98,6 +94,7 @@ pub(crate) struct FunctionDataBuilder {
 }
 
 impl FunctionDataBuilder {
+    /// Creates empty operand pools with optional deduplication.
     pub(crate) fn new(deduplicate_operands: bool) -> Self {
         Self {
             operands64: Vec::new(),
@@ -129,14 +126,46 @@ impl FunctionDataBuilder {
         push_operand(&mut self.operands128, None, operand.cast()).map(Operand128Idx::new)
     }
 
+    /// Reads a packed operand from the 64-bit pool.
     pub(crate) fn operand64<T>(&self, index: Operand64Idx<T>) -> Operand64<T> {
         self.operands64[index.index()].cast()
     }
 
+    /// Reads a packed operand from the 128-bit pool.
     pub(crate) fn operand128<T>(&self, index: Operand128Idx<T>) -> Operand128<T> {
         self.operands128[index.index()].cast()
     }
 
+    /// Resolves an instruction's declared inline or pooled destination local.
+    pub(crate) fn local_destination(&self, destination: LocalDestination) -> u16 {
+        match destination {
+            LocalDestination::Inline(local) => local,
+            LocalDestination::Third64(index) => self.operand64(index).c(),
+            LocalDestination::Second64(index) => self.operand64(index).b(),
+            LocalDestination::Second128(index) => self.operand128(index).b(),
+            LocalDestination::Third128(index) => self.operand128(index).c(),
+        }
+    }
+
+    /// Checks whether an instruction might overwrite a local.
+    pub(crate) fn may_write_local(&self, instruction: Instruction, lane: ValueLane, local: u16) -> bool {
+        match instruction.value_effect() {
+            InstructionValueEffect::Unknown => true,
+            InstructionValueEffect::LocalStore(written_lane, written_local) => {
+                lane == written_lane && local == written_local
+            }
+            InstructionValueEffect::LocalWrite(written_lane, destination) => {
+                lane == written_lane && local == self.local_destination(destination)
+            }
+            InstructionValueEffect::LocalResult(destination) => {
+                matches!(instruction.effects(), InstructionEffects::Operands { output: Some(output), .. } if output == lane)
+                    && local == self.local_destination(destination)
+            }
+            _ => false,
+        }
+    }
+
+    /// Finalizes the operand pools, branch tables, and exception handlers.
     pub(crate) fn finish(self) -> WasmFunctionData {
         WasmFunctionData {
             operands64: self.operands64.into_boxed_slice(),
@@ -159,8 +188,7 @@ fn push_operand<T: Copy + Ord>(
         Some(Entry::Vacant(entry)) => Some(entry),
         None => None,
     };
-    let index =
-        u32::try_from(operands.len()).map_err(|_| crate::ParseError::Other("operand pool is too large".into()))?;
+    let index = u32::try_from(operands.len()).map_err(|_| crate::ParseError::Other("operand pool is too large"))?;
     operands.push(operand);
     if let Some(entry) = entry {
         entry.insert(index);
@@ -181,8 +209,7 @@ pub(crate) struct FunctionBuilder<'a> {
     lane_counts: ValueCounts,
     max_lane_counts: ValueCounts,
     metadata: &'a ModuleMetadata,
-    local_types: Vec<ValueLane>,
-    local_addr_map: Vec<u16>,
+    locals: Vec<(ValueLane, u16)>,
     uses_local_memory: bool,
 }
 
@@ -191,15 +218,13 @@ impl<'a> FunctionBuilder<'a> {
     pub(crate) fn new(
         metadata: &'a ModuleMetadata,
         signature: &'a Signature,
-        local_types: Vec<ValueLane>,
-        local_addr_map: Vec<u16>,
+        locals: Vec<(ValueLane, u16)>,
         body_size: usize,
         context: FunctionLoweringContext,
         options: &ParserOptions,
     ) -> Self {
         Self {
-            local_types,
-            local_addr_map,
+            locals,
             metadata,
             emitter: Emitter::new(body_size, context, options),
             control_stack: alloc::vec![ControlFrame {
@@ -243,7 +268,7 @@ impl<'a> FunctionBuilder<'a> {
 
     fn atomic_wait(&mut self, memarg: wasmparser::MemArg, width: u8, op: AtomicWaitOp) -> Result<()> {
         if memarg.align != width.trailing_zeros() as u8 {
-            return Err(crate::ParseError::Other("invalid atomic alignment".into()));
+            return Err(crate::ParseError::Other("invalid atomic alignment"));
         }
         let (address, memory) = self.memory_operand(memarg)?;
         let inputs: &[ValueLane] = match op {
@@ -289,6 +314,7 @@ impl ModuleMetadata {
         }
     }
 
+    /// Collects the types and operand lanes needed for function lowering.
     pub(crate) fn new(
         types: &TypeSection,
         code_type_addrs: &[u32],
@@ -357,6 +383,7 @@ impl ModuleMetadata {
         }
     }
 
+    /// Looks up a function signature by type index.
     pub(crate) fn signature(&self, idx: u32) -> Result<&Signature> {
         self.signatures
             .get(idx as usize)
@@ -392,8 +419,8 @@ impl ModuleMetadata {
         Self::indexed_lane(&self.tables, IndexKind::Table, idx)
     }
 
-    fn indexed_lane(lanes: &[ValueLane], entity: IndexKind, idx: u32) -> Result<ValueLane> {
-        lanes.get(idx as usize).copied().ok_or(crate::ParseError::IndexOutOfBounds { kind: entity, index: idx })
+    fn indexed_lane(sizes: &[ValueLane], entity: IndexKind, idx: u32) -> Result<ValueLane> {
+        sizes.get(idx as usize).copied().ok_or(crate::ParseError::IndexOutOfBounds { kind: entity, index: idx })
     }
 
     fn storage_size(storage: StorageType) -> ValueLane {
@@ -452,21 +479,20 @@ impl VisitSimdOperator<'_> for ValidateThenVisit<'_, '_> {
     wasmparser::for_each_visit_simd_operator!(validate_then_visit_simd);
 }
 
+/// Lowers a function body without running the Wasm validator.
 pub(crate) fn process_operators(
     body: FunctionBody<'_>,
-    locals: (Vec<ValueLane>, Vec<u16>),
+    locals: Vec<(ValueLane, u16)>,
     metadata: &ModuleMetadata,
     context: FunctionLoweringContext,
     allocs: OperatorsReaderAllocations,
     options: &ParserOptions,
 ) -> Result<(Vec<Instruction>, FunctionDataBuilder, bool, ValueCounts, OperatorsReaderAllocations)> {
-    let (local_types, local_addr_map) = locals;
     let body_size = body.as_bytes().len();
     let reader = body.get_binary_reader_for_operators()?;
     let mut reader = OperatorsReader::new_with_allocs(reader, allocs);
     let signature = metadata.signature(context.ty_idx)?;
-    let mut builder =
-        FunctionBuilder::new(metadata, signature, local_types, local_addr_map, body_size, context, options);
+    let mut builder = FunctionBuilder::new(metadata, signature, locals, body_size, context, options);
 
     while !reader.eof() {
         let res =
@@ -497,11 +523,12 @@ pub(crate) fn process_operators(
     Ok((instructions, data, builder.uses_local_memory, builder.max_lane_counts, reader.into_allocations()))
 }
 
+/// Validates and lowers a function body in one pass.
 #[cfg(feature = "validate")]
 pub(crate) fn process_operators_and_validate(
     mut validator: FuncValidator<ValidatorResources>,
     body: FunctionBody<'_>,
-    locals: (Vec<ValueLane>, Vec<u16>),
+    locals: Vec<(ValueLane, u16)>,
     metadata: &ModuleMetadata,
     context: FunctionLoweringContext,
     allocs: OperatorsReaderAllocations,
@@ -514,13 +541,11 @@ pub(crate) fn process_operators_and_validate(
     FuncValidatorAllocations,
     OperatorsReaderAllocations,
 )> {
-    let (local_types, local_addr_map) = locals;
     let body_size = body.as_bytes().len();
     let reader = body.get_binary_reader_for_operators()?;
     let mut reader = OperatorsReader::new_with_allocs(reader, allocs);
     let signature = metadata.signature(context.ty_idx)?;
-    let mut builder =
-        FunctionBuilder::new(metadata, signature, local_types, local_addr_map, body_size, context, options);
+    let mut builder = FunctionBuilder::new(metadata, signature, locals, body_size, context, options);
 
     while !reader.eof() {
         let position = reader.original_position();
@@ -652,16 +677,16 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_i64_atomic_rmw16_cmpxchg_u => 2, visit_i64_atomic_rmw32_cmpxchg_u => 4,
         }
         memory [Addr] => [S32] {
-            visit_i32_load => I32Load [load(Instruction::LoadLocal32)],
-            visit_f32_load => F32Load [load(Instruction::LoadLocal32)],
-            visit_i32_load8_s => I32Load8S [load(Instruction::LoadLocal8S32)],
-            visit_i32_load8_u => I32Load8U [load(Instruction::LoadLocal8U32)],
-            visit_i32_load16_s => I32Load16S [load(Instruction::LoadLocal16S32)],
-            visit_i32_load16_u => I32Load16U [load(Instruction::LoadLocal16U32)],
+            visit_i32_load => I32Load [load(Instruction::I32LoadLocal)],
+            visit_f32_load => F32Load [load(Instruction::I32LoadLocal)],
+            visit_i32_load8_s => I32Load8S [load(Instruction::I32Load8SLocal)],
+            visit_i32_load8_u => I32Load8U [load(Instruction::I32Load8ULocal)],
+            visit_i32_load16_s => I32Load16S [load(Instruction::I32Load16SLocal)],
+            visit_i32_load16_u => I32Load16U [load(Instruction::I32Load16ULocal)],
         }
         memory [Addr] => [S64] {
-            visit_i64_load => I64Load [load(Instruction::LoadLocal64)],
-            visit_f64_load => F64Load [load(Instruction::LoadLocal64)], visit_i64_load8_s => I64Load8S,
+            visit_i64_load => I64Load [load(Instruction::I64LoadLocal)],
+            visit_f64_load => F64Load [load(Instruction::I64LoadLocal)], visit_i64_load8_s => I64Load8S,
             visit_i64_load8_u => I64Load8U, visit_i64_load16_s => I64Load16S,
             visit_i64_load16_u => I64Load16U, visit_i64_load32_s => I64Load32S,
             visit_i64_load32_u => I64Load32U,
@@ -672,7 +697,8 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
         }
         memory [Addr, S64] => [] {
             visit_f64_store => F64Store [store64()], visit_i64_store8 => I64Store8,
-            visit_i64_store16 => I64Store16, visit_i64_store32 => I64Store32, visit_i64_store => I64Store [store64()],
+            visit_i64_store16 => I64Store16,
+            visit_i64_store32 => I64Store32, visit_i64_store => I64Store [store64()],
         }
         fixed [] => [] { visit_data_drop(segment: u32) => DataDrop, visit_elem_drop(segment: u32) => ElemDrop }
         fixed [] => [S32] { visit_i32_const(value: i32) => Const32, visit_ref_func(function: u32) => RefFunc }
@@ -734,26 +760,26 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_i32_ge_u => I32GeU [compare(CmpOp::GeU)],
             visit_f32_eq => F32Eq, visit_f32_ne => F32Ne, visit_f32_lt => F32Lt, visit_f32_gt => F32Gt,
             visit_f32_le => F32Le, visit_f32_ge => F32Ge,
-            visit_i32_add => I32Add [integer32(BinOp::IAdd, true)],
-            visit_i32_sub => I32Sub [integer32(BinOp::ISub, false)],
-            visit_i32_mul => I32Mul [integer32(BinOp::IMul, true)],
+            visit_i32_add => I32Add [binary32(BinOp::IAdd)],
+            visit_i32_sub => I32Sub [binary32(BinOp::ISub)],
+            visit_i32_mul => I32Mul [binary32(BinOp::IMul)],
             visit_i32_div_s => I32DivS, visit_i32_div_u => I32DivU,
             visit_i32_rem_s => I32RemS, visit_i32_rem_u => I32RemU,
-            visit_i32_and => I32And [integer32(BinOp::IAnd, true)],
-            visit_i32_or => I32Or [integer32(BinOp::IOr, true)],
-            visit_i32_xor => I32Xor [integer32(BinOp::IXor, true)],
-            visit_i32_shl => I32Shl [integer32(BinOp::IShl, false)],
-            visit_i32_shr_s => I32ShrS [integer32(BinOp::IShrS, false)],
-            visit_i32_shr_u => I32ShrU [integer32(BinOp::IShrU, false)],
-            visit_i32_rotl => I32Rotl [integer32(BinOp::IRotl, false)],
-            visit_i32_rotr => I32Rotr [integer32(BinOp::IRotr, false)],
-            visit_f32_add => F32Add [float32(BinOp::FAdd, true)],
-            visit_f32_sub => F32Sub [float32(BinOp::FSub, false)],
-            visit_f32_mul => F32Mul [float32(BinOp::FMul, true)],
-            visit_f32_div => F32Div [float32(BinOp::FDiv, false)],
-            visit_f32_min => F32Min [float32(BinOp::FMin, true)],
-            visit_f32_max => F32Max [float32(BinOp::FMax, true)],
-            visit_f32_copysign => F32Copysign [float32(BinOp::FCopysign, false)],
+            visit_i32_and => I32And [binary32(BinOp::IAnd)],
+            visit_i32_or => I32Or [binary32(BinOp::IOr)],
+            visit_i32_xor => I32Xor [binary32(BinOp::IXor)],
+            visit_i32_shl => I32Shl [binary32(BinOp::IShl)],
+            visit_i32_shr_s => I32ShrS [binary32(BinOp::IShrS)],
+            visit_i32_shr_u => I32ShrU [binary32(BinOp::IShrU)],
+            visit_i32_rotl => I32Rotl [binary32(BinOp::IRotl)],
+            visit_i32_rotr => I32Rotr [binary32(BinOp::IRotr)],
+            visit_f32_add => F32Add [binary32(BinOp::FAdd)],
+            visit_f32_sub => F32Sub [binary32(BinOp::FSub)],
+            visit_f32_mul => F32Mul [binary32(BinOp::FMul)],
+            visit_f32_div => F32Div [binary32(BinOp::FDiv)],
+            visit_f32_min => F32Min [binary32(BinOp::FMin)],
+            visit_f32_max => F32Max [binary32(BinOp::FMax)],
+            visit_f32_copysign => F32Copysign [binary32(BinOp::FCopysign)],
         }
         fixed [S64, S64] => [S32] {
             visit_i64_eq => I64Eq [compare(CmpOp::Eq)],
@@ -770,26 +796,26 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_f64_le => F64Le, visit_f64_ge => F64Ge,
         }
         fixed [S64, S64] => [S64] {
-            visit_i64_add => I64Add [integer64(BinOp::IAdd, true)],
-            visit_i64_sub => I64Sub [integer64(BinOp::ISub, false)],
-            visit_i64_mul => I64Mul [integer64(BinOp::IMul, true)],
+            visit_i64_add => I64Add [binary64(BinOp::IAdd)],
+            visit_i64_sub => I64Sub [binary64(BinOp::ISub)],
+            visit_i64_mul => I64Mul [binary64(BinOp::IMul)],
             visit_i64_div_s => I64DivS, visit_i64_div_u => I64DivU, visit_i64_rem_s => I64RemS,
             visit_i64_rem_u => I64RemU,
-            visit_i64_and => I64And [integer64(BinOp::IAnd, true)],
-            visit_i64_or => I64Or [integer64(BinOp::IOr, true)],
-            visit_i64_xor => I64Xor [integer64(BinOp::IXor, true)],
-            visit_i64_shl => I64Shl [integer64(BinOp::IShl, false)],
-            visit_i64_shr_s => I64ShrS [integer64(BinOp::IShrS, false)],
-            visit_i64_shr_u => I64ShrU [integer64(BinOp::IShrU, false)],
-            visit_i64_rotl => I64Rotl [integer64(BinOp::IRotl, false)],
-            visit_i64_rotr => I64Rotr [integer64(BinOp::IRotr, false)],
-            visit_f64_add => F64Add [float64(BinOp::FAdd, true)],
-            visit_f64_sub => F64Sub [float64(BinOp::FSub, false)],
-            visit_f64_mul => F64Mul [float64(BinOp::FMul, true)],
-            visit_f64_div => F64Div [float64(BinOp::FDiv, false)],
-            visit_f64_min => F64Min [float64(BinOp::FMin, true)],
-            visit_f64_max => F64Max [float64(BinOp::FMax, true)],
-            visit_f64_copysign => F64Copysign [float64(BinOp::FCopysign, false)],
+            visit_i64_and => I64And [binary64(BinOp::IAnd)],
+            visit_i64_or => I64Or [binary64(BinOp::IOr)],
+            visit_i64_xor => I64Xor [binary64(BinOp::IXor)],
+            visit_i64_shl => I64Shl [binary64(BinOp::IShl)],
+            visit_i64_shr_s => I64ShrS [binary64(BinOp::IShrS)],
+            visit_i64_shr_u => I64ShrU [binary64(BinOp::IShrU)],
+            visit_i64_rotl => I64Rotl [binary64(BinOp::IRotl)],
+            visit_i64_rotr => I64Rotr [binary64(BinOp::IRotr)],
+            visit_f64_add => F64Add [binary64(BinOp::FAdd)],
+            visit_f64_sub => F64Sub [binary64(BinOp::FSub)],
+            visit_f64_mul => F64Mul [binary64(BinOp::FMul)],
+            visit_f64_div => F64Div [binary64(BinOp::FDiv)],
+            visit_f64_min => F64Min [binary64(BinOp::FMin)],
+            visit_f64_max => F64Max [binary64(BinOp::FMax)],
+            visit_f64_copysign => F64Copysign [binary64(BinOp::FCopysign)],
         }
         fixed [S64, S64, S64, S64] => [S64, S64] { visit_i64_add128 => I64Add128, visit_i64_sub128 => I64Sub128 }
         fixed [S64, S64] => [S64, S64] { visit_i64_mul_wide_s => I64MulWideS, visit_i64_mul_wide_u => I64MulWideU }
@@ -860,48 +886,35 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
 
     fn visit_call(&mut self, function_index: u32) -> Result<()> {
         let signature = self.metadata.function_signature(function_index)?;
-        self.emit_boundary(&signature.params, &signature.results, Instruction::Call(function_index))
+        self.emit_call(&signature.params, &signature.results, Instruction::Call(function_index), None)
     }
 
     fn visit_call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<()> {
-        let table_size = self.metadata.table_index_lane(table_index)?;
-        let operand = self.push64(Operand64::<(u32, u32)>::new(type_index, table_index))?;
-        let signature = self.metadata.signature(type_index)?;
-        self.pop_expect(table_size)?;
-        self.emit_boundary(&signature.params, &signature.results, Instruction::CallIndirect(operand))
+        self.lower_call_indirect(type_index, table_index, false)
     }
 
     fn visit_call_ref(&mut self, type_index: u32) -> Result<()> {
         let signature = self.metadata.signature(type_index)?;
-        self.pop_expect(ValueLane::S32)?;
-        self.emit_boundary(&signature.params, &signature.results, Instruction::CallRef(type_index))
+        let arg = CallRefArg { type_index, reload_argument: signature.params.contains(&ValueLane::S32) };
+        self.emit_call(&signature.params, &signature.results, Instruction::CallRef(arg), Some(ValueLane::S32))
     }
 
     fn visit_return_call(&mut self, function_index: u32) -> Result<()> {
         let signature = self.metadata.function_signature(function_index)?;
-        self.apply_effect(&signature.params, &[])?;
+        self.emit_call(&signature.params, &[], Instruction::ReturnCall(function_index), None)?;
         self.mark_unreachable();
-        self.emitter.emit_boundary(Instruction::ReturnCall(function_index))?;
         Ok(())
     }
 
     fn visit_return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<()> {
-        let table_size = self.metadata.table_index_lane(table_index)?;
-        let signature = self.metadata.signature(type_index)?;
-        self.pop_expect(table_size)?;
-        self.apply_effect(&signature.params, &[])?;
-        self.mark_unreachable();
-        let operand = self.push64(Operand64::<(u32, u32)>::new(type_index, table_index))?;
-        self.emitter.emit_boundary(Instruction::ReturnCallIndirect(operand))?;
-        Ok(())
+        self.lower_call_indirect(type_index, table_index, true)
     }
 
     fn visit_return_call_ref(&mut self, type_index: u32) -> Result<()> {
         let signature = self.metadata.signature(type_index)?;
-        self.pop_expect(ValueLane::S32)?;
-        self.apply_effect(&signature.params, &[])?;
+        let arg = CallRefArg { type_index, reload_argument: signature.params.contains(&ValueLane::S32) };
+        self.emit_call(&signature.params, &[], Instruction::ReturnCallRef(arg), Some(ValueLane::S32))?;
         self.mark_unreachable();
-        self.emitter.emit_boundary(Instruction::ReturnCallRef(type_index))?;
         Ok(())
     }
 
@@ -1073,7 +1086,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
                 .control_stack
                 .last_mut()
                 .filter(|ctx| matches!(ctx.kind, BlockKind::If) && !ctx.has_else)
-                .ok_or_else(|| crate::ParseError::Other("else without matching if".into()))?;
+                .ok_or(crate::ParseError::Other("else without matching if"))?;
             ctx.end_reachable |= !ctx.unreachable;
             ctx.has_else = true;
             let end = *ctx.end.get_or_insert_with(|| self.emitter.new_label());
@@ -1088,8 +1101,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_end(&mut self) -> Result<()> {
-        let ctx =
-            self.control_stack.pop().ok_or_else(|| crate::ParseError::Other("end without control frame".into()))?;
+        let ctx = self.control_stack.pop().ok_or(crate::ParseError::Other("end without control frame"))?;
         if let Some(end) = ctx.end {
             self.emitter.bind(end)?;
         }
@@ -1124,10 +1136,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
         if destination.shape.is_none()
             && let Some(target) = self.branch_label(destination.frame)
         {
-            self.emitter.branch_if(false, target)?;
-            // Preserve legacy reachability for direct br_if backedges only.
-            self.control_stack[destination.frame].end_reachable = true;
-            return Ok(());
+            return self.emitter.branch_if(false, target);
         }
         let fallthrough = self.emitter.new_label();
         self.emitter.branch_if(true, fallthrough)?;
@@ -1141,8 +1150,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
         self.pop_expect(ValueLane::S32)?;
 
         let mut pads = Vec::new();
-        let label_count =
-            depths.len().checked_add(1).ok_or_else(|| crate::ParseError::Other("branch table is too large".into()))?;
+        let label_count = depths.len().checked_add(1).ok_or(crate::ParseError::Other("branch table is too large"))?;
         let mut labels = Vec::with_capacity(label_count);
         let reachable = !self.is_unreachable();
         let direct = reachable && self.emitter.optimizations_enabled();
@@ -1217,7 +1225,8 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_memory_init(&mut self, data_index: u32, memory: u32) -> Result<()> {
-        let dst = self.memory_address_lane(memory)?;
+        let dst = self.metadata.memory_address_lane(memory)?;
+        self.mark_memory(memory);
         let operand = self.push64(Operand64::<(u32, u32)>::new(data_index, memory))?;
         self.emit(&[dst, ValueLane::S32, ValueLane::S32], &[], Instruction::MemoryInit(operand))
     }
@@ -1310,22 +1319,8 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 }
 
-macro_rules! impl_visit_simd_operator {
-    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
-        $(impl_visit_operator!(@@$proposal $op $({ $($arg: $argty),* })? => $visit ($($ann:tt)*));)*
-    };
-
-    (@@simd $($rest:tt)* ) => {};
-    (@@relaxed_simd $($rest:tt)* ) => {};
-    (@@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*)) => {
-        fn $visit(&mut self $($(,$arg: $argty)*)?) -> Result<()> {
-            Err(crate::ParseError::UnsupportedOperator(stringify!($visit)))
-        }
-    };
-}
-
 impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
-    wasmparser::for_each_visit_simd_operator!(impl_visit_simd_operator);
+    wasmparser::for_each_visit_simd_operator!(impl_visit_operator);
 
     lowering_ops! {
         memory [Addr] => [S128] {
@@ -1426,10 +1421,10 @@ impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
             visit_i32x4_relaxed_trunc_f64x2_u_zero => I32x4RelaxedTruncF64x2UZero,
         }
         fixed [S128, S128] => [S128] {
-            visit_v128_and => V128And [vector(BinOp128::And, true)],
-            visit_v128_andnot => V128AndNot [vector(BinOp128::AndNot, false)],
-            visit_v128_or => V128Or [vector(BinOp128::Or, true)],
-            visit_v128_xor => V128Xor [vector(BinOp128::Xor, true)],
+            visit_v128_and => V128And,
+            visit_v128_andnot => V128AndNot,
+            visit_v128_or => V128Or,
+            visit_v128_xor => V128Xor,
             visit_i8x16_swizzle => I8x16Swizzle, visit_i8x16_eq => I8x16Eq,
             visit_i8x16_ne => I8x16Ne, visit_i8x16_lt_s => I8x16LtS, visit_i8x16_lt_u => I8x16LtU,
             visit_i8x16_gt_s => I8x16GtS, visit_i8x16_gt_u => I8x16GtU, visit_i8x16_le_s => I8x16LeS,
@@ -1462,9 +1457,9 @@ impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
             visit_i16x8_mul => I16x8Mul, visit_i32x4_add => I32x4Add, visit_i32x4_sub => I32x4Sub,
             visit_i32x4_min_s => I32x4MinS, visit_i32x4_min_u => I32x4MinU, visit_i32x4_max_s => I32x4MaxS,
             visit_i32x4_max_u => I32x4MaxU, visit_i32x4_mul => I32x4Mul,
-            visit_i64x2_add => I64x2Add [vector(BinOp128::I64x2Add, true)],
+            visit_i64x2_add => I64x2Add,
             visit_i64x2_sub => I64x2Sub,
-            visit_i64x2_mul => I64x2Mul [vector(BinOp128::I64x2Mul, true)],
+            visit_i64x2_mul => I64x2Mul,
             visit_i16x8_extmul_low_i8x16_s => I16x8ExtMulLowI8x16S,
             visit_i16x8_extmul_low_i8x16_u => I16x8ExtMulLowI8x16U,
             visit_i16x8_extmul_high_i8x16_s => I16x8ExtMulHighI8x16S,
@@ -1552,38 +1547,32 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn local(&self, idx: u32) -> Result<(ValueLane, u16)> {
-        let size = *self
-            .local_types
+        self.locals
             .get(idx as usize)
-            .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::Local, index: idx })?;
-        let addr = *self.local_addr_map.get(idx as usize).ok_or_else(|| {
-            crate::ParseError::Other(error_message!("local address missing" | "local address missing: {idx}"))
-        })?;
-        Ok((size, addr))
+            .copied()
+            .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::Local, index: idx })
     }
 
-    /// Increments a physical lane count, rejecting functions too large for the encoded count.
-    fn increment_lane(counts: &mut ValueCounts, lane: ValueLane) -> Result<()> {
+    /// Increments and returns a physical lane count, rejecting counts too large to encode.
+    fn increment_lane(counts: &mut ValueCounts, lane: ValueLane) -> Result<u16> {
         let count = match lane {
             ValueLane::S32 => &mut counts.c32,
             ValueLane::S64 => &mut counts.c64,
             ValueLane::S128 => &mut counts.c128,
         };
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| crate::ParseError::Other("logical operand lane count is too large".into()))?;
-        Ok(())
+        *count = count.checked_add(1).ok_or(crate::ParseError::Other("logical operand lane count is too large"))?;
+        Ok(*count)
     }
 
     /// Pushes logical operands while maintaining the lane counts used by `DropKeep` and their
     /// maximum, which the runtime reserves when it enters the function.
     fn push_sizes(&mut self, sizes: &[ValueLane]) -> Result<()> {
         for &size in sizes {
-            Self::increment_lane(&mut self.lane_counts, size)?;
+            let count = Self::increment_lane(&mut self.lane_counts, size)?;
             match size {
-                ValueLane::S32 => self.max_lane_counts.c32 = self.max_lane_counts.c32.max(self.lane_counts.c32),
-                ValueLane::S64 => self.max_lane_counts.c64 = self.max_lane_counts.c64.max(self.lane_counts.c64),
-                ValueLane::S128 => self.max_lane_counts.c128 = self.max_lane_counts.c128.max(self.lane_counts.c128),
+                ValueLane::S32 => self.max_lane_counts.c32 = self.max_lane_counts.c32.max(count),
+                ValueLane::S64 => self.max_lane_counts.c64 = self.max_lane_counts.c64.max(count),
+                ValueLane::S128 => self.max_lane_counts.c128 = self.max_lane_counts.c128.max(count),
             }
             self.operand_stack.push(size);
         }
@@ -1596,12 +1585,9 @@ impl<'a> FunctionBuilder<'a> {
         if self.operand_stack.len() == frame_height && self.is_unreachable() {
             return Ok(());
         }
-        let actual = self
-            .operand_stack
-            .pop()
-            .ok_or_else(|| crate::ParseError::Other("logical operand stack underflow".into()))?;
+        let actual = self.operand_stack.pop().ok_or(crate::ParseError::Other("logical operand stack underflow"))?;
         if actual != expected {
-            return Err(crate::ParseError::Other("logical operand width mismatch".into()));
+            return Err(crate::ParseError::Other("logical operand width mismatch"));
         }
         match actual {
             ValueLane::S32 => self.lane_counts.c32 -= 1,
@@ -1624,7 +1610,46 @@ impl<'a> FunctionBuilder<'a> {
         self.emitter.emit(instruction)
     }
 
-    /// Applies stack effects and seals a call or terminator's instruction boundary.
+    fn lower_call_indirect(&mut self, type_index: u32, table_index: u32, tail: bool) -> Result<()> {
+        let index_lane = self.metadata.table_index_lane(table_index)?;
+        let signature = self.metadata.signature(type_index)?;
+        let flags = IndirectCallFlags::new(index_lane == ValueLane::S64, signature.params.contains(&index_lane));
+        let instruction = if let Ok(table_index) = u8::try_from(table_index) {
+            let arg = CallIndirectInlineArg { type_index, table_index, flags };
+            if tail { Instruction::ReturnCallIndirectInline(arg) } else { Instruction::CallIndirectInline(arg) }
+        } else {
+            let indices = self.push64(Operand64::<(u32, u32)>::new(type_index, table_index))?;
+            let arg = CallIndirectArg { indices, flags };
+            if tail { Instruction::ReturnCallIndirect(arg) } else { Instruction::CallIndirect(arg) }
+        };
+        let results = if tail { &[][..] } else { &signature.results };
+        self.emit_call(&signature.params, results, instruction, Some(index_lane))?;
+        if tail {
+            self.mark_unreachable();
+        }
+        Ok(())
+    }
+
+    /// Applies a call's stack effects and records its accumulator results.
+    fn emit_call(
+        &mut self,
+        inputs: &[ValueLane],
+        outputs: &[ValueLane],
+        instruction: Instruction,
+        selector: Option<ValueLane>,
+    ) -> Result<()> {
+        if let Some(lane) = selector {
+            self.pop_expect(lane)?;
+        }
+        self.apply_effect(inputs, outputs)?;
+        let mut lanes = tinywasm_types::ValueLanes::EMPTY;
+        for lane in inputs.iter().copied().chain(selector) {
+            lanes = lanes.with(lane);
+        }
+        self.emitter.emit_call(instruction, lanes, outputs)
+    }
+
+    /// Applies stack effects and seals a helper's materialized-stack boundary.
     fn emit_boundary(&mut self, inputs: &[ValueLane], outputs: &[ValueLane], instruction: Instruction) -> Result<()> {
         self.apply_effect(inputs, outputs)?;
         self.emitter.emit_boundary(instruction)

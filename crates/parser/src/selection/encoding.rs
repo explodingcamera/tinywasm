@@ -2,12 +2,12 @@
 use crate::{Result, visit::FunctionDataBuilder};
 use tinywasm_types::{Instruction, Instruction::*, *};
 
-/// Resolves a compact memory operand without allocating a pool entry.
+/// Resolves and compacts a memory operand without allocating a pool entry.
 pub(super) fn compact_memory(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<Operand64<CompactMemoryOperand>> {
     Operand64::try_from_memory(data.operand128(memory.memory_arg_idx), memory.address64)
 }
 
-/// Packs a memory operand and two local slots when they fit the compact encoding.
+/// Encodes a memory operand with two small local indices.
 pub(super) fn memory_locals(
     data: &mut FunctionDataBuilder,
     memory: MemoryArg,
@@ -45,82 +45,6 @@ pub(super) fn pool128(data: &mut FunctionDataBuilder, instruction: Instruction) 
         Const128Imm(value) => data.push128(Operand128::<[u8; 16]>::new(u128::from(value).to_le_bytes())),
         _ => unreachable!("expected a vector constant"),
     }
-}
-
-/// Decodes specialized and pooled local constants uniformly.
-pub(super) fn local_const32(data: &FunctionDataBuilder, instruction: Instruction) -> Option<(BinOp, u16, i32)> {
-    match instruction {
-        AddLocalConst32(arg) => Some((BinOp::IAdd, arg.local, arg.value)),
-        SubLocalConst32(arg) => Some((BinOp::ISub, arg.local, arg.value)),
-        MulLocalConst32(arg) => Some((BinOp::IMul, arg.local, arg.value)),
-        AndLocalConst32(arg) => Some((BinOp::IAnd, arg.local, arg.value)),
-        ShrULocalConst32(arg) => Some((BinOp::IShrU, arg.local, arg.value)),
-        BinOpLocalConst32(packed) => {
-            let value = data.operand64(packed.index);
-            Some((packed.op, value.a(), value.b() as i32))
-        }
-        _ => None,
-    }
-}
-
-/// Decodes a pooled 64-bit local constant.
-pub(super) fn local_const64(data: &FunctionDataBuilder, instruction: Instruction) -> Option<(BinOp, u16, i64)> {
-    let BinOpLocalConst64(packed) = instruction else { return None };
-    let value = data.operand128(packed.index);
-    Some((packed.op, value.a(), value.b() as i64))
-}
-
-/// Decodes a pooled vector local constant.
-pub(super) fn local_const128(
-    data: &FunctionDataBuilder,
-    instruction: Instruction,
-) -> Option<(BinOp128, u16, Operand128Idx<[u8; 16]>)> {
-    let BinOpLocalConst128(packed) = instruction else { return None };
-    let value = data.operand64(packed.index);
-    Some((packed.op, value.a(), value.b()))
-}
-
-/// Encodes the dedicated 32-bit local operations before falling back to a pooled operand.
-pub(super) fn encode_local_const32(
-    data: &mut FunctionDataBuilder,
-    op: BinOp,
-    local: u16,
-    value: i32,
-) -> Result<Instruction> {
-    let arg = I32LocalArg { value, local };
-    Ok(match op {
-        BinOp::IAdd => AddLocalConst32(arg),
-        BinOp::ISub => SubLocalConst32(arg),
-        BinOp::IMul => MulLocalConst32(arg),
-        BinOp::IAnd => AndLocalConst32(arg),
-        BinOp::IShrU => ShrULocalConst32(arg),
-        _ => BinOpLocalConst32(PackedOp::new(op, data.push64(Operand64::<(u16, u32)>::new(local, value as u32))?)),
-    })
-}
-
-/// Encodes dedicated stack-immediate operations.
-pub(super) fn stack_const32(op: BinOp, value: i32) -> Instruction {
-    match op {
-        BinOp::IAnd => AndConst32(value),
-        BinOp::IXor => XorConst32(value),
-        BinOp::IShrU => ShrUConst32(value),
-        _ => BinOpStackConst32(op, value),
-    }
-}
-
-macro_rules! local_const_set {
-    ($($name:ident, $op:ty, $value:ty, [$($cast:tt)*], $pool:ident, $operand:ty, $set:ident, $tee:ident;)*) => {$(
-        /// Encodes a local constant operation with a destination local.
-        pub(super) fn $name(data: &mut FunctionDataBuilder, op: $op, src: u16, dst: u16, value: $value, tee: bool) -> Result<Instruction> {
-            let index = data.$pool(<$operand>::new(src, dst, value $($cast)*))?;
-            Ok(if tee { $tee(PackedOp::new(op, index)) } else { $set(PackedOp::new(op, index)) })
-        }
-    )*};
-}
-local_const_set! {
-    local_const_set32, BinOp, i32, [as u32], push64, Operand64<(u16, u16, u32)>, BinOpLocalConstSet32, BinOpLocalConstTee32;
-    local_const_set64, BinOp, i64, [as u64], push128, Operand128<(u16, u16, u64)>, BinOpLocalConstSet64, BinOpLocalConstTee64;
-    local_const_set128, BinOp128, Operand128Idx<[u8; 16]>, [], push64, Operand64<(u16, u16, Operand128Idx<[u8; 16]>)>, BinOpLocalConstSet128, BinOpLocalConstTee128;
 }
 
 /// Decodes a preceding integer comparison, not the incoming instruction.
@@ -173,8 +97,8 @@ pub(super) fn jump_cmp_local_local(
     })
 }
 
-/// Allocates a private target operand for a stack/local comparison.
-pub(super) fn jump_cmp_stack_local(
+/// Allocates a private target operand for an accumulator/local comparison.
+pub(super) fn jump_cmp_acc_local(
     data: &mut FunctionDataBuilder,
     target: u32,
     local: u16,
@@ -182,11 +106,7 @@ pub(super) fn jump_cmp_stack_local(
     width64: bool,
 ) -> Result<Instruction> {
     let index = data.push_target64(Operand64::<(u32, u16)>::new(target, local))?;
-    Ok(if width64 {
-        JumpCmpStackLocal64(PackedOp::new(op, index))
-    } else {
-        JumpCmpStackLocal32(PackedOp::new(op, index))
-    })
+    Ok(if width64 { JumpCmpAccLocal64(PackedOp::new(op, index)) } else { JumpCmpAccLocal32(PackedOp::new(op, index)) })
 }
 
 /// Encodes a local/immediate comparison, specializing zero equality tests.
@@ -206,12 +126,12 @@ pub(super) fn jump_cmp_local_const32(
     )))
 }
 
-/// Encodes a 64-bit local comparison with a representable 32-bit immediate.
+/// Encodes a 64-bit local comparison with a full-width immediate.
 pub(super) fn jump_cmp_local_const64(
     data: &mut FunctionDataBuilder,
     target: u32,
     local: u16,
-    value: i32,
+    value: i64,
     op: CmpOp,
 ) -> Result<Instruction> {
     if value == 0 && matches!(op, CmpOp::Eq | CmpOp::Ne) {
@@ -219,12 +139,12 @@ pub(super) fn jump_cmp_local_const64(
     }
     Ok(JumpCmpLocalConst64(PackedOp::new(
         op,
-        data.push_target128(Operand128::<(u32, i32, u16)>::new(target, value, local))?,
+        data.push_target128(Operand128::<(u32, i64, u16)>::new(target, value, local))?,
     )))
 }
 
-/// Encodes a 32-bit stack/immediate comparison.
-pub(super) fn jump_cmp_stack_const32(
+/// Encodes a 32-bit accumulator/immediate comparison.
+pub(super) fn jump_cmp_acc_const32(
     data: &mut FunctionDataBuilder,
     target: u32,
     value: i32,
@@ -237,11 +157,11 @@ pub(super) fn jump_cmp_stack_const32(
             _ => {}
         }
     }
-    Ok(JumpCmpStackConst32(PackedOp::new(op, data.push_target64(Operand64::<(u32, i32)>::new(target, value))?)))
+    Ok(JumpCmpAccConst32(PackedOp::new(op, data.push_target64(Operand64::<(u32, i32)>::new(target, value))?)))
 }
 
-/// Encodes a 64-bit stack/immediate comparison.
-pub(super) fn jump_cmp_stack_const64(
+/// Encodes a 64-bit accumulator/immediate comparison.
+pub(super) fn jump_cmp_acc_const64(
     data: &mut FunctionDataBuilder,
     target: u32,
     value: i64,
@@ -254,7 +174,7 @@ pub(super) fn jump_cmp_stack_const64(
             _ => {}
         }
     }
-    Ok(JumpCmpStackConst64(PackedOp::new(op, data.push_target128(Operand128::<(u32, i64)>::new(target, value))?)))
+    Ok(JumpCmpAccConst64(PackedOp::new(op, data.push_target128(Operand128::<(u32, i64)>::new(target, value))?)))
 }
 
 /// Encodes a stack update, tee, and branch using a private target operand.
@@ -282,30 +202,22 @@ pub(super) fn update_jump(
     on_zero: bool,
     global: bool,
 ) -> Result<Instruction> {
-    if let Some(delta) = op.inc_delta(immediate) {
-        Ok(if global {
-            IncGlobalJump32(
-                data.push_target128(Operand128::<GlobalUpdateOperand>::new(target, delta, address, on_zero))?,
-            )
+    let delta = op.inc_delta(immediate);
+    let value = delta.unwrap_or(immediate);
+    Ok(if global {
+        let index = data.push_target128(Operand128::<GlobalUpdateOperand>::new(target, value, address, on_zero))?;
+        if delta.is_some() {
+            I32AddGlobalSetConstJump(index)
         } else {
-            IncLocalJump32(data.push_target128(Operand128::<LocalUpdateOperand>::new(
-                target,
-                delta,
-                address as u16,
-                on_zero,
-            ))?)
-        })
+            BinOpGlobalConstSetJump32(PackedOp::new(op, index))
+        }
     } else {
-        Ok(if global {
-            BinOpGlobalConstJump32(PackedOp::new(
-                op,
-                data.push_target128(Operand128::<GlobalUpdateOperand>::new(target, immediate, address, on_zero))?,
-            ))
+        let index =
+            data.push_target128(Operand128::<LocalUpdateOperand>::new(target, value, address as u16, on_zero))?;
+        if delta.is_some() {
+            I32AddLocalSetConstJump(index)
         } else {
-            BinOpLocalConstJump32(PackedOp::new(
-                op,
-                data.push_target128(Operand128::<LocalUpdateOperand>::new(target, immediate, address as u16, on_zero))?,
-            ))
-        })
-    }
+            BinOpLocalConstSetJump32(PackedOp::new(op, index))
+        }
+    })
 }

@@ -2,9 +2,7 @@ use crate::log::debug;
 #[cfg(parallel_parser)]
 use crate::validation::{FuncToValidate, ValidatorResources};
 use crate::validation::{FuncValidatorAllocations, Validator};
-use crate::{
-    ParseError, ParseLimitKind, ParserOptions, Result, SectionKind, TypeKind, conversion::*, macros::error_message,
-};
+use crate::{ParseError, ParseLimitKind, ParserOptions, Result, SectionKind, TypeKind, conversion::*};
 use alloc::{boxed::Box, vec::Vec};
 use core::marker::PhantomData;
 use core::ops::Range;
@@ -26,11 +24,8 @@ pub(crate) struct ModuleReader<'a> {
     operators_reader_allocations: Option<OperatorsReaderAllocations>,
     translation_metadata: Option<crate::visit::ModuleMetadata>,
 
-    has_code_section: bool,
-    has_type_section: bool,
     marker: PhantomData<&'a [u8]>,
 
-    pub(crate) version: Option<u16>,
     pub(crate) start_func: Option<u32>,
     pub(crate) types: TypeSection,
     pub(crate) code_type_addrs: Box<[u32]>,
@@ -78,29 +73,17 @@ impl<'a> ModuleReader<'a> {
         let mut validator = validator;
         #[cfg(not(feature = "validate"))]
         let _ = validator;
-        fn check_section(section: SectionKind, duplicate: bool) -> Result<()> {
-            debug!("found {section} section");
-            if duplicate {
-                return Err(ParseError::DuplicateSection(section));
-            }
-            Ok(())
-        }
-
         match payload {
-            Payload::Version { num, encoding, range } => {
+            Payload::Version { num: _num, encoding, range: _range } => {
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
-                    validator.version(num, encoding, &range)?;
+                    validator.version(_num, encoding, &_range)?;
                 }
-                #[cfg(not(feature = "validate"))]
-                let _ = range;
-                self.version = Some(num);
                 if let wasmparser::Encoding::Component = encoding {
                     return Err(ParseError::InvalidEncoding(encoding));
                 }
             }
             Payload::StartSection { func, range } => {
-                check_section(SectionKind::Start, self.start_func.is_some())?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
                     validator.start_section(func, &range)?;
@@ -110,9 +93,7 @@ impl<'a> ModuleReader<'a> {
                 self.start_func = Some(func);
             }
             Payload::TypeSection(reader) => {
-                check_section(SectionKind::Type, self.has_type_section)?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                self.has_type_section = true;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
                     validator.type_section(&reader)?;
@@ -124,10 +105,10 @@ impl<'a> ModuleReader<'a> {
                     let expanded = types
                         .len()
                         .checked_add(group.types().len())
-                        .ok_or_else(|| ParseError::Other("type section item count overflow".into()))?;
+                        .ok_or(ParseError::Other("type section item count overflow"))?;
                     options.limits.check(ParseLimitKind::SectionItems, expanded)?;
-                    let group_start = u32::try_from(types.len())
-                        .map_err(|_| ParseError::Other("type section is too large".into()))?;
+                    let group_start =
+                        u32::try_from(types.len()).map_err(|_| ParseError::Other("type section is too large"))?;
                     let group_len = convert_rec_group(group, group_start, &mut types)?;
                     rec_group_lengths.push(group_len);
                 }
@@ -137,7 +118,6 @@ impl<'a> ModuleReader<'a> {
                 };
             }
             Payload::GlobalSection(reader) => {
-                check_section(SectionKind::Global, !self.globals.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -146,7 +126,6 @@ impl<'a> ModuleReader<'a> {
                 self.globals = convert_module_globals(reader, &mut self.global_types)?;
             }
             Payload::TableSection(reader) => {
-                check_section(SectionKind::Table, !self.tables.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -172,7 +151,6 @@ impl<'a> ModuleReader<'a> {
                 self.tables = tables.into_boxed_slice();
             }
             Payload::MemorySection(reader) => {
-                check_section(SectionKind::Memory, !self.memory_types.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -182,7 +160,6 @@ impl<'a> ModuleReader<'a> {
                     reader.into_iter().map(|memory| Ok(convert_module_memory(memory?))).collect::<Result<_>>()?;
             }
             Payload::TagSection(reader) => {
-                check_section(SectionKind::Tag, !self.tags.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -195,10 +172,7 @@ impl<'a> ModuleReader<'a> {
                         ParseError::InvalidTypeReference { expected: TypeKind::Function, index: tag.type_idx },
                     )?;
                     if !ty.results().is_empty() {
-                        return Err(ParseError::Other(error_message!(
-                            "tag type must not have results" | "tag type must not have results: {}",
-                            tag.type_idx
-                        )));
+                        return Err(ParseError::Other("tag type must not have results"));
                     }
                     tags.push(tag);
                 }
@@ -217,7 +191,6 @@ impl<'a> ModuleReader<'a> {
                     .collect::<Result<_>>()?;
             }
             Payload::DataSection(reader) => {
-                check_section(SectionKind::Data, !self.data.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -231,9 +204,6 @@ impl<'a> ModuleReader<'a> {
             Payload::DataCountSection { count, range } => {
                 debug!("Found data count section");
                 options.limits.check(ParseLimitKind::SectionItems, count as usize)?;
-                if !self.data.is_empty() {
-                    return Err(ParseError::SectionOutOfOrder(SectionKind::DataCount));
-                }
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
                     validator.data_count_section(count, &range)?;
@@ -242,7 +212,6 @@ impl<'a> ModuleReader<'a> {
                 let _ = (count, range);
             }
             Payload::FunctionSection(reader) => {
-                check_section(SectionKind::Function, !self.code_type_addrs.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -264,7 +233,6 @@ impl<'a> ModuleReader<'a> {
                 self.code_results = results.into_boxed_slice();
             }
             Payload::ImportSection(reader) => {
-                check_section(SectionKind::Import, !self.imports.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 if options.limits.max_section_items.is_some() {
                     // Compact import groups can expand well beyond the outer
@@ -281,7 +249,7 @@ impl<'a> ModuleReader<'a> {
                         };
                         expanded = expanded
                             .checked_add(group_len)
-                            .ok_or_else(|| ParseError::Other("import section item count overflow".into()))?;
+                            .ok_or(ParseError::Other("import section item count overflow"))?;
                         options.limits.check(ParseLimitKind::SectionItems, expanded)?;
                     }
                 }
@@ -308,11 +276,7 @@ impl<'a> ModuleReader<'a> {
                                 ParseError::InvalidTypeReference { expected: TypeKind::Function, index: tag.type_idx },
                             )?;
                             if !ty.results().is_empty() {
-                                return Err(ParseError::Other(error_message!(
-                                    "tag import type must not have results"
-                                        | "tag import type must not have results: {}",
-                                    tag.type_idx
-                                )));
+                                return Err(ParseError::Other("tag import type must not have results"));
                             }
                         }
                         _ => {}
@@ -322,7 +286,6 @@ impl<'a> ModuleReader<'a> {
                 self.imports = imports.into_boxed_slice();
             }
             Payload::ExportSection(reader) => {
-                check_section(SectionKind::Export, !self.exports.is_empty())?;
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
@@ -332,10 +295,6 @@ impl<'a> ModuleReader<'a> {
             }
             Payload::End(offset) => {
                 debug!("Reached end of module");
-                if self.end_reached {
-                    return Err(ParseError::DuplicateSection(SectionKind::End));
-                }
-
                 #[cfg(feature = "validate")]
                 if let Some(validator) = validator.as_mut() {
                     validator.end(offset)?;
@@ -351,12 +310,10 @@ impl<'a> ModuleReader<'a> {
             Payload::CodeSectionStart { .. } | Payload::CodeSectionEntry(_) => {
                 unreachable!("code section payload handled separately")
             }
-            Payload::UnknownSection { id, .. } => {
-                return Err(ParseError::UnsupportedSection(SectionKind::Unknown(id)));
-            }
+            Payload::UnknownSection { id, .. } => return Err(ParseError::UnsupportedSection(SectionKind::Unknown(id))),
             _section => {
                 debug!("unsupported parser payload: {_section:?}");
-                return Err(ParseError::Other("unsupported parser payload".into()));
+                return Err(ParseError::Other("unsupported parser payload"));
             }
         }
 
@@ -373,11 +330,6 @@ impl<'a> ModuleReader<'a> {
     ) -> Result<bool> {
         debug!("Found code section ({count} functions)");
         options.limits.check(ParseLimitKind::SectionItems, count as usize)?;
-        if self.has_code_section {
-            return Err(ParseError::DuplicateSection(SectionKind::Code));
-        }
-
-        self.has_code_section = true;
         self.code.reserve(count as usize);
         #[cfg(feature = "validate")]
         if let Some(validator) = validator {
@@ -426,17 +378,15 @@ impl<'a> ModuleReader<'a> {
         };
 
         let ordinal = self.code.len();
-        let ty_idx = *self
-            .code_type_addrs
-            .get(ordinal)
-            .ok_or_else(|| ParseError::Other("code entry has no function signature".into()))?;
+        let ty_idx =
+            *self.code_type_addrs.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
         let context = FunctionLoweringContext {
             ty_idx,
             self_func_addr: self
                 .imported_func_count
                 .checked_add(ordinal)
                 .and_then(|idx| u32::try_from(idx).ok())
-                .ok_or_else(|| ParseError::Other("function index is too large".into()))?,
+                .ok_or(ParseError::Other("function index is too large"))?,
             function_results: self.code_results[ordinal],
         };
         let metadata = self.translation_metadata();
@@ -520,19 +470,12 @@ impl<'a> ModuleReader<'a> {
         func_to_validate: Option<FuncToValidate<ValidatorResources>>,
     ) -> Result<()> {
         let ordinal = self.code.len() + self.pending_functions.as_ref().map_or(0, Vec::len);
-        let results = *self
-            .code_results
-            .get(ordinal)
-            .ok_or_else(|| ParseError::Other("code entry has no function signature".into()))?;
-        let ty_idx = *self
-            .code_type_addrs
-            .get(ordinal)
-            .ok_or_else(|| ParseError::Other("code entry has no function signature".into()))?;
+        let results =
+            *self.code_results.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
+        let ty_idx =
+            *self.code_type_addrs.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
         let job = crate::parallel::PendingFunction { ordinal, results, func_to_validate, ty_idx, body };
-        self.pending_functions
-            .as_mut()
-            .ok_or_else(|| ParseError::Other("function queued without pending storage".into()))?
-            .push(job);
+        self.pending_functions.as_mut().ok_or(ParseError::Other("function queued without pending storage"))?.push(job);
         Ok(())
     }
 
@@ -560,7 +503,7 @@ impl<'a> ModuleReader<'a> {
         }
 
         if self.code_type_addrs.len() != self.code.len() {
-            return Err(ParseError::Other("Code and code type address count mismatch".into()));
+            return Err(ParseError::Other("Code and code type address count mismatch"));
         }
 
         let func_type_idxs = self

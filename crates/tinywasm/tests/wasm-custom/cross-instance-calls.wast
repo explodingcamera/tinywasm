@@ -1,0 +1,47 @@
+;; tinywasm-fuel: 2
+;; Each caller must recover its own memory after returning or catching a throw.
+(module $leaf
+  (tag (export "tag"))
+  (memory 1)
+  (data (i32.const 0) "\2a")
+  (func (export "read") (result i32) (i32.load (i32.const 0)))
+  (func (export "throw") (throw 0))
+)
+(register "leaf" $leaf)
+
+(module $middle
+  (import "leaf" "read" (func $read (result i32)))
+  (import "leaf" "throw" (func $throw))
+  (memory 1)
+  (data (i32.const 0) "\07")
+  (func (export "normal") (result i32)
+    (i32.add (call $read) (i32.load (i32.const 0))))
+  (func (export "tail") (result i32) (return_call $read))
+  (func (export "throw") (return_call $throw))
+)
+(register "middle" $middle)
+
+(module
+  (import "middle" "normal" (func $normal (result i32)))
+  (import "middle" "tail" (func $tail (result i32)))
+  (import "leaf" "tag" (tag $tag))
+  (import "leaf" "throw" (func $throw))
+  (import "middle" "throw" (func $tail-throw))
+  (memory 1)
+  (data (i32.const 0) "\03")
+
+  (func (export "normal") (result i32)
+    (i32.add (call $normal) (i32.load (i32.const 0))))
+  (func (export "tail") (result i32)
+    (i32.add (call $tail) (i32.load (i32.const 0))))
+  (func (export "catch-normal") (result i32)
+    (block $caught (try_table (catch $tag $caught) (call $throw)))
+    (i32.load (i32.const 0)))
+  (func (export "catch-tail") (result i32)
+    (block $caught (try_table (catch $tag $caught) (call $tail-throw)))
+    (i32.load (i32.const 0)))
+)
+(assert_return (invoke "normal") (i32.const 52))
+(assert_return (invoke "tail") (i32.const 45))
+(assert_return (invoke "catch-normal") (i32.const 3))
+(assert_return (invoke "catch-tail") (i32.const 3))

@@ -41,14 +41,6 @@ impl<T: Copy + Default> StackLane<T> {
         &self.slots[..self.top]
     }
 
-    /// Synchronizes the unchanged live height forwarded into a tail-dispatch handler.
-    #[cfg(tw_tail_calls)]
-    #[inline(always)]
-    pub(crate) fn set_height(&mut self, height: usize) {
-        debug_assert_eq!(height, self.top);
-        self.top = height;
-    }
-
     /// Pushes a value within the current function's reservation, without growing the allocation.
     #[inline(always)]
     pub(crate) fn push(&mut self, value: T) {
@@ -72,13 +64,6 @@ impl<T: Copy + Default> StackLane<T> {
         self.reserve(required)?;
         self.push(value);
         Ok(())
-    }
-
-    /// Pushes a copy of a live value.
-    #[inline(always)]
-    pub(crate) fn push_copy(&mut self, index: usize) {
-        let value = *self.get(index);
-        self.push(value);
     }
 
     #[inline]

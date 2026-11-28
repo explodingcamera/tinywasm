@@ -1,5 +1,4 @@
 use crate::ParseLimitKind;
-use alloc::boxed::Box;
 use core::fmt::{Debug, Display};
 use wasmparser::Encoding;
 
@@ -142,6 +141,8 @@ pub enum ParseError {
     /// An unsupported operator was encountered
     UnsupportedOperator(&'static str),
     /// The WebAssembly reader or validator rejected the module.
+    ///
+    /// The upstream error type is exempt from TinyWasm's semver guarantees.
     Wasmparser(wasmparser::Error),
     /// An invalid encoding was encountered
     InvalidEncoding(Encoding),
@@ -185,8 +186,11 @@ pub enum ParseError {
         /// The configured maximum.
         limit: usize,
     },
-    /// An unknown error occurred
-    Other(Box<str>),
+    /// An error opening or reading the module input.
+    #[cfg(feature = "std")]
+    Io(crate::std::io::Error),
+    /// Another parse error with a static message.
+    Other(&'static str),
 }
 
 impl Display for ParseError {
@@ -208,7 +212,9 @@ impl Display for ParseError {
             Self::UnexpectedEnd { .. } => "unexpected end-of-file",
             Self::TrailingBytes { .. } => "trailing bytes",
             Self::LimitExceeded { .. } => "parse limit exceeded",
-            Self::Other(_) => "unknown parse error",
+            #[cfg(feature = "std")]
+            Self::Io(_) => "error reading module input",
+            Self::Other(message) => message,
         })
     }
 
@@ -236,7 +242,9 @@ impl Display for ParseError {
             Self::UnexpectedEnd { offset } => write!(f, "unexpected end-of-file at offset {offset}"),
             Self::TrailingBytes { offset } => write!(f, "trailing bytes at offset {offset}"),
             Self::LimitExceeded { kind, limit } => write!(f, "parse limit exceeded: {kind} (maximum {limit})"),
-            Self::Other(message) => write!(f, "unknown error: {message}"),
+            #[cfg(feature = "std")]
+            Self::Io(error) => write!(f, "error reading module input: {error}"),
+            Self::Other(message) => f.write_str(message),
         }
     }
 }
@@ -247,6 +255,8 @@ impl PartialEq for ParseError {
             (Self::InvalidType, Self::InvalidType) | (Self::EndNotReached, Self::EndNotReached) => true,
             (Self::UnsupportedOperator(a), Self::UnsupportedOperator(b)) => a == b,
             (Self::Other(a), Self::Other(b)) => a == b,
+            #[cfg(feature = "std")]
+            (Self::Io(a), Self::Io(b)) => a.kind() == b.kind(),
             (Self::UnsupportedSection(a), Self::UnsupportedSection(b))
             | (Self::DuplicateSection(a), Self::DuplicateSection(b))
             | (Self::EmptySection(a), Self::EmptySection(b))
@@ -280,6 +290,8 @@ impl core::error::Error for ParseError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Wasmparser(error) => Some(error),
+            #[cfg(feature = "std")]
+            Self::Io(error) => Some(error),
             _ => None,
         }
     }

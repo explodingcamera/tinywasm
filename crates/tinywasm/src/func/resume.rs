@@ -144,9 +144,9 @@ impl ExecutionInner<'_> {
 impl FuncExecution<'_> {
     /// Resume execution with the given fuel budget.
     ///
-    /// Fuel is checked at taken branches, calls, returns, throws, and synthetic checkpoints, so
-    /// execution may overshoot the requested fuel. By default, checkpoints target 1,024 emitted
-    /// interpreter instructions, with up to three extra instructions for pending fusion.
+    /// Fuel is checked at control-flow boundaries and synthetic checkpoints, so execution may
+    /// overshoot the requested fuel. Checkpoints target 1,024 emitted interpreter instructions by
+    /// default. Accumulator spills and reloads can extend a checkpoint interval.
     /// Synthetic checkpoints cost no fuel. Taken loop backedges are checked even without them.
     /// Completion and traps take precedence over suspension after their instruction executes.
     /// A synchronous host callback finishes before suspension at its call boundary.

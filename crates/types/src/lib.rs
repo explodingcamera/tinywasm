@@ -41,11 +41,13 @@ const fn max_page_count(arch: MemoryArch, page_size: u64) -> u64 {
 
 mod instructions;
 mod operands;
+mod operations;
 mod reference;
 mod types;
 mod value;
 pub use instructions::*;
 pub use operands::*;
+pub use operations::*;
 pub use reference::*;
 pub use types::*;
 pub use value::*;
@@ -350,8 +352,6 @@ pub type GlobalAddr = Addr;
 pub type TagAddr = Addr;
 pub type ElemAddr = Addr;
 pub type DataAddr = Addr;
-pub type ExternAddr = Addr;
-pub type ConstIdx = Addr;
 
 // additional internal addresses
 /// A function index in a WebAssembly module's function index space.
@@ -441,6 +441,26 @@ impl ValueLane {
             Self::S64 => s64,
             Self::S128 => s128,
         }
+    }
+}
+
+/// A set of physical operand lanes.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+pub struct ValueLanes(u8);
+
+impl ValueLanes {
+    /// No operand lanes.
+    pub const EMPTY: Self = Self(0);
+
+    /// Includes a lane in the set.
+    pub const fn with(self, lane: ValueLane) -> Self {
+        Self(self.0 | (1 << lane as u8))
+    }
+
+    /// Returns whether the set includes a lane.
+    pub const fn contains(self, lane: ValueLane) -> bool {
+        self.0 & (1 << lane as u8) != 0
     }
 }
 

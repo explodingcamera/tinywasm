@@ -33,7 +33,7 @@ cargo test-wasm-1
 cargo test-wasm-2
 cargo test-wasm-3
 cargo test-wasm-custom
-cargo test-wast crates/tinywasm/tests/wasm-custom/table-basics.wast
+cargo test-wast crates/tinywasm/tests/wasm-custom/tables.wast
 ```
 
 Set `RUST_LOG=debug` when running `cargo test-wast` to see executor debug logs.

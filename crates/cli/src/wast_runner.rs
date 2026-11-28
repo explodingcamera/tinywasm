@@ -224,6 +224,14 @@ impl WastRunner {
     pub fn run_file(&mut self, file: TestFile<'_>) -> Result<()> {
         let test_group = self.test_group(file.name(), file.parent());
         let wast_raw = file.raw();
+        let fuel_slice = match wast_raw.lines().next().and_then(|line| line.strip_prefix(";; tinywasm-fuel:")) {
+            Some(value) => value
+                .trim()
+                .parse::<std::num::NonZeroU32>()
+                .with_context(|| format!("{}: expected a positive fuel slice", file.name()))?
+                .get(),
+            None => TEST_FUEL_SLICE,
+        };
         let wast = file.wast()?;
         let directives = wast.directives()?;
 
@@ -338,7 +346,7 @@ impl WastRunner {
                     let module = module_registry.get_idx(call.module);
                     let args = convert_wastargs(&mut store, call.args)?;
                     let res = catch_unwind_silent(|| {
-                        exec_fn_instance(module, &mut store, call.name, &args, &mut call_results)
+                        exec_fn_instance(module, &mut store, call.name, &args, &mut call_results, fuel_slice)
                     });
                     let Ok(Err(tinywasm::Error::Trap(trap))) = res else {
                         test_group.add_result(
@@ -377,7 +385,7 @@ impl WastRunner {
                         let module = module_registry.get_idx(invoke.module);
                         let args = convert_wastargs(&mut store, invoke.args)
                             .map_err(|err| tinywasm::Error::Other(err.to_string()))?;
-                        exec_fn_instance(module, &mut store, invoke.name, &args, &mut call_results)
+                        exec_fn_instance(module, &mut store, invoke.name, &args, &mut call_results, fuel_slice)
                     });
                     match res {
                         Err(err) => test_group.add_result(
@@ -424,7 +432,7 @@ impl WastRunner {
                         let module = module_registry.get_idx(invoke.module);
                         let args = convert_wastargs(&mut store, invoke.args)
                             .map_err(|err| tinywasm::Error::Other(err.to_string()))?;
-                        exec_fn_instance(module, &mut store, invoke.name, &args, &mut call_results)
+                        exec_fn_instance(module, &mut store, invoke.name, &args, &mut call_results, fuel_slice)
                     });
                     let result = match res {
                         Err(err) => Err(anyhow!("test panicked: {}", try_downcast_panic(err))),
@@ -478,10 +486,11 @@ impl WastRunner {
                     let res: Result<Result<()>, _> = catch_unwind_silent(|| {
                         let args = convert_wastargs(&mut store, invoke.args)?;
                         let module = module_registry.get_idx(invoke.module);
-                        exec_fn_instance(module, &mut store, invoke.name, &args, &mut call_results).map_err(|e| {
-                            error!("failed to execute function: {e:?}");
-                            e
-                        })?;
+                        exec_fn_instance(module, &mut store, invoke.name, &args, &mut call_results, fuel_slice)
+                            .map_err(|e| {
+                                error!("failed to execute function: {e:?}");
+                                e
+                            })?;
                         Ok(())
                     });
                     let res = res.map_err(|e| anyhow!("test panicked: {}", try_downcast_panic(e))).and_then(|r| r);
@@ -563,11 +572,18 @@ impl WastRunner {
                         let module = module_registry
                             .get(invoke.module)
                             .ok_or_else(|| anyhow!("module instance was not found"))?;
-                        exec_fn_instance(Some(module.id()), &mut store, invoke.name, &args, &mut call_results)
-                            .map_err(|e| {
-                                error!("failed to execute function: {e:?}");
-                                e
-                            })?;
+                        exec_fn_instance(
+                            Some(module.id()),
+                            &mut store,
+                            invoke.name,
+                            &args,
+                            &mut call_results,
+                            fuel_slice,
+                        )
+                        .map_err(|e| {
+                            error!("failed to execute function: {e:?}");
+                            e
+                        })?;
                         if !expected_alternatives.iter().any(|expected| expected.len() == call_results.len()) {
                             return Err(anyhow!(
                                 "expected {} results, got {}",
@@ -724,24 +740,6 @@ impl<'a> WastBuffer<'a> {
     }
 }
 
-fn exec_with_budget(
-    func: &tinywasm::Function,
-    store: &mut Store,
-    args: &[WasmValue],
-    results: &mut [WasmValue],
-) -> Result<(), tinywasm::Error> {
-    let mut exec = func.call_resumable(store, args, results)?;
-    for _ in 0..TEST_MAX_SUSPENSIONS {
-        if let ExecProgress::Completed(()) = exec.resume_with_fuel(TEST_FUEL_SLICE)? {
-            return Ok(());
-        }
-    }
-    Err(tinywasm::Error::Other(format!(
-        "testsuite execution exhausted {} fuel slices of {} units",
-        TEST_MAX_SUSPENSIONS, TEST_FUEL_SLICE
-    )))
-}
-
 fn try_downcast_panic(panic: Box<dyn std::any::Any + Send>) -> String {
     let info = panic.downcast_ref::<panic::PanicHookInfo>().map(ToString::to_string);
     let info_string = panic.downcast_ref::<String>().cloned();
@@ -755,6 +753,7 @@ fn exec_fn_instance(
     name: &str,
     args: &[WasmValue],
     results: &mut Vec<WasmValue>,
+    fuel_slice: u32,
 ) -> Result<(), tinywasm::Error> {
     let Some(instance) = instance else {
         return Err(tinywasm::Error::Other("no instance found".to_string()));
@@ -765,7 +764,15 @@ fn exec_fn_instance(
     let func = instance.func_untyped(store, name)?;
     results.clear();
     results.resize(func.ty(store)?.results().len(), WasmValue::I32(0));
-    exec_with_budget(&func, store, args, results)
+    let mut exec = func.call_resumable(store, args, results)?;
+    for _ in 0..TEST_MAX_SUSPENSIONS {
+        if let ExecProgress::Completed(()) = exec.resume_with_fuel(fuel_slice)? {
+            return Ok(());
+        }
+    }
+    Err(tinywasm::Error::Other(format!(
+        "testsuite execution exhausted {TEST_MAX_SUSPENSIONS} fuel slices of {fuel_slice} units"
+    )))
 }
 
 fn catch_unwind_silent<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
@@ -840,13 +847,11 @@ fn wastarg2tinywasmvalue(store: &mut Store, arg: wast::WastArg) -> Result<WasmVa
         V128(i) => WasmValue::V128(i.to_le_bytes()),
         RefExtern(v) => tinywasm::ExternRef::try_new(store, v)?.into(),
         RefNull(t) => match t {
-            wast::core::HeapType::Abstract { shared: false, ty: AbstractHeapType::Func } => RefValue::Null.into(),
-            wast::core::HeapType::Abstract { shared: false, ty: AbstractHeapType::Extern | AbstractHeapType::Any } => {
-                RefValue::Null.into()
-            }
-            _ => {
-                bail!("unsupported arg type: refnull: {:?}", t);
-            }
+            wast::core::HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Func | AbstractHeapType::Extern | AbstractHeapType::Any,
+            } => RefValue::Null.into(),
+            _ => bail!("unsupported arg type: refnull: {t:?}"),
         },
         RefHost(value) => RefValue::Any(tinywasm::ExternRef::try_new(store, value)?.to_any()).into(),
     })
@@ -940,18 +945,14 @@ fn wastretcore2tinywasmvalue(ret: wast::core::WastRetCore) -> Result<ExpectedVal
         RefExtern(None) => ExpectedValue::RefExtern,
         RefFunc(Some(wast::token::Index::Num(n, _))) => ExpectedValue::RefFuncExact(n),
         RefFunc(None) => ExpectedValue::RefFunc,
-        RefFunc(v) => {
-            bail!("unsupported arg type: reffunc: {:?}", v);
-        }
+        RefFunc(v) => bail!("unsupported arg type: reffunc: {:?}", v),
         RefAny => ExpectedValue::RefAny,
         RefEq => ExpectedValue::RefEq,
         RefI31 | RefI31Shared => ExpectedValue::RefI31,
         RefStruct => ExpectedValue::RefStruct,
         RefArray => ExpectedValue::RefArray,
         RefHost(value) => ExpectedValue::RefHostExact(value),
-        a => {
-            bail!("unsupported arg type {:?}", a);
-        }
+        a => bail!("unsupported arg type {a:?}"),
     })
 }
 

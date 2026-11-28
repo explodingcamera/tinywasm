@@ -66,7 +66,7 @@ fn process_function_job(
         self_func_addr: imported_func_count
             .checked_add(job.ordinal)
             .and_then(|idx| u32::try_from(idx).ok())
-            .ok_or_else(|| ParseError::Other("function index is too large".into()))?,
+            .ok_or(ParseError::Other("function index is too large"))?,
         function_results: job.results,
     };
     #[cfg(feature = "validate")]
@@ -143,7 +143,7 @@ pub(crate) fn process_pending(
 
         let mut codes = Vec::with_capacity(code_count);
         for handle in handles {
-            let chunk = handle.join().map_err(|_| ParseError::Other("worker thread panicked".into()))??;
+            let chunk = handle.join().map_err(|_| ParseError::Other("worker thread panicked"))??;
             codes.extend(chunk);
         }
         Ok(codes)

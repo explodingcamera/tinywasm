@@ -5,22 +5,9 @@ use tinywasm::types::{
 pub fn print_results(results: &[WasmValue]) {
     match results {
         [] => {}
-        [value] => println!("{}", format_value(value)),
-        values => {
-            let formatted = values.iter().map(format_value).collect::<Vec<_>>().join(", ");
-            println!("[{formatted}]");
-        }
+        [value] => println!("{value:?}"),
+        values => println!("{values:?}"),
     }
-}
-
-pub fn format_value(value: &WasmValue) -> String {
-    format!("{value:?}")
-}
-
-pub fn color_enabled() -> bool {
-    use std::io::IsTerminal;
-
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 pub fn format_wasm_type(ty: WasmType) -> &'static str {

@@ -37,6 +37,7 @@ mod macros;
 mod module;
 mod selection;
 mod validation;
+mod value_tracker;
 mod visit;
 
 #[cfg(parallel_parser)]
@@ -73,7 +74,8 @@ pub struct ParserOptions {
 
     /// Target number of emitted guest instructions between synthetic execution checkpoints.
     ///
-    /// Defaults to 1,024. The pending fusion window can add up to three instructions per interval.
+    /// Defaults to 1,024. Lowering can add instructions for accumulator spills and reloads
+    /// before inserting the next checkpoint.
     /// Larger intervals reduce checkpoint overhead but allow longer straight-line execution before
     /// a resumable invocation checks its budget. Taken control-flow boundaries are checked separately.
     pub checkpoint_interval: core::num::NonZeroUsize,
@@ -244,14 +246,8 @@ impl Parser {
             // Leave room for one byte beyond the limit to distinguish EOF.
             increment = increment.min(remaining.saturating_add(1));
         }
-        let new_len =
-            len.checked_add(increment).ok_or_else(|| ParseError::Other("stream buffer is too large".into()))?;
-        buffer.try_reserve(increment).map_err(|e| {
-            ParseError::Other(macros::error_message!(
-                "Error reserving stream buffer" | "Error reserving stream buffer: {}",
-                e
-            ))
-        })?;
+        let new_len = len.checked_add(increment).ok_or(ParseError::Other("stream buffer is too large"))?;
+        buffer.try_reserve(increment).map_err(|_| ParseError::Other("could not reserve stream buffer"))?;
         buffer.resize(new_len, 0);
         let read_bytes = loop {
             match stream.read(&mut buffer[len..]) {
@@ -259,16 +255,12 @@ impl Parser {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     buffer.truncate(len);
-                    return Err(ParseError::Other(macros::error_message!(
-                        "Error reading from stream" | "Error reading from stream: {}",
-                        e
-                    )));
+                    return Err(ParseError::Io(e));
                 }
             }
         };
         buffer.truncate(len + read_bytes);
-        let next_total =
-            total_read.checked_add(read_bytes).ok_or_else(|| ParseError::Other("stream byte count overflow".into()))?;
+        let next_total = total_read.checked_add(read_bytes).ok_or(ParseError::Other("stream byte count overflow"))?;
         self.options.limits.check(ParseLimitKind::ModuleBytes, next_total)?;
         *total_read = next_total;
         Ok(read_bytes)
@@ -293,24 +285,14 @@ impl Parser {
             }
         }
 
-        if !reader.end_reached {
-            return Err(ParseError::EndNotReached);
-        }
-
         reader.process_pending_functions(&self.options)?;
         reader.into_module()
     }
 
     #[cfg(feature = "std")]
     /// Parse a [`Module`] from a file. Requires `std` feature.
-    pub fn parse_module_file(&self, path: impl AsRef<crate::std::path::Path> + Clone) -> Result<Module> {
-        let file = crate::std::fs::File::open(&path).map_err(|e| {
-            ParseError::Other(macros::error_message!(
-                "Error opening file" | "Error opening file {:?}: {}",
-                path.as_ref(),
-                e
-            ))
-        })?;
+    pub fn parse_module_file(&self, path: impl AsRef<crate::std::path::Path>) -> Result<Module> {
+        let file = crate::std::fs::File::open(path).map_err(ParseError::Io)?;
         self.parse_module_stream(&mut crate::std::io::BufReader::new(file))
     }
 
@@ -405,14 +387,6 @@ impl Parser {
                 }
             };
         }
-    }
-}
-
-impl TryFrom<ModuleReader<'_>> for Module {
-    type Error = ParseError;
-
-    fn try_from(reader: ModuleReader<'_>) -> Result<Self> {
-        reader.into_module()
     }
 }
 

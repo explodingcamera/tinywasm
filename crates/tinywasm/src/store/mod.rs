@@ -12,6 +12,7 @@ use crate::interpreter::{RuntimeValue, ValueRef};
 use crate::reference::{ReferentKind, RootedItem, StoreId, StoredRef};
 use crate::{Engine, Error, ExnRef, FuncRef, ModuleInstance, RefValue, Result, Trap, UnwrapExt, WasmValue};
 
+mod call_values;
 mod const_expr;
 mod data;
 mod element;
@@ -27,6 +28,7 @@ mod types;
 // The high bit selects shared storage. MemAddr::MAX is reserved for modules without a first memory.
 pub(crate) const SHARED_MEM_BIT: MemAddr = 1 << 31;
 
+pub(crate) use call_values::FuncValueTypes;
 use const_expr::eval_const;
 pub(crate) use gc::{GcObjectKind, data_range, decode_data, default_value, pop_value, push_value};
 pub(crate) use memory::{MemValue, MemoryInstance, memory_oob};
@@ -177,47 +179,6 @@ pub(crate) struct Code {
     /// Store-addressed module instances and their resolved imports.
     pub(crate) instances: Vec<ModuleInstance>,
 }
-
-#[derive(Clone, Copy)]
-pub(crate) enum FuncValueTypes {
-    Params,
-    Results,
-}
-
-pub(crate) struct StackValueIter<'a> {
-    store: &'a mut Store,
-    type_addr: TypeAddr,
-    types: FuncValueTypes,
-    index: StackBase,
-    position: usize,
-    len: usize,
-}
-
-impl Iterator for StackValueIter<'_> {
-    type Item = WasmValue;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.position == self.len {
-            return None;
-        }
-        let ty = {
-            let func_ty = self.store.state.get_canonical_func_type(self.type_addr);
-            match self.types {
-                FuncValueTypes::Params => func_ty.params()[self.position],
-                FuncValueTypes::Results => func_ty.results()[self.position],
-            }
-        };
-        self.position += 1;
-        Some(self.store.stack_value(ty, &mut self.index).expect_unreachable("invalid typed host value"))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.len - self.position;
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for StackValueIter<'_> {}
 
 #[cfg(feature = "debug")]
 impl core::fmt::Debug for Store {
@@ -422,25 +383,6 @@ impl Store {
         })
     }
 
-    pub(crate) fn stack_value_iter(
-        &mut self,
-        type_addr: TypeAddr,
-        types: FuncValueTypes,
-        index: StackBase,
-    ) -> Result<StackValueIter<'_>, Trap> {
-        let canonical = self.state.get_canonical_func_type(type_addr);
-        let canonical = match types {
-            FuncValueTypes::Params => canonical.params(),
-            FuncValueTypes::Results => canonical.results(),
-        };
-        let len = canonical.len();
-        let reference_count = canonical.iter().filter(|ty| matches!(ty, WasmType::Ref(_))).count();
-        if reference_count != 0 {
-            self.state.roots.reserve(reference_count)?;
-        }
-        Ok(StackValueIter { store: self, type_addr, types, index, position: 0, len })
-    }
-
     pub(crate) fn push_wasm_values(&mut self, values: &[WasmValue]) -> Result<()> {
         for value in values {
             let value = value.to_runtime(self)?;
@@ -566,7 +508,7 @@ impl Store {
         type_addr: TypeAddr,
         stack_base: StackBase,
     ) -> Result<R> {
-        let mut values = cold_err!(self.stack_value_iter(type_addr, FuncValueTypes::Results, stack_base))?;
+        let mut values = cold_err!(self.call_value_iter(type_addr, FuncValueTypes::Results, stack_base, None))?;
         let result = cold_err!(R::from_wasm_values(&mut values));
         self.value_stack.truncate_to_base(stack_base);
         result

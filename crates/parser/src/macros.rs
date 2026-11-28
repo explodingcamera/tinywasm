@@ -1,17 +1,3 @@
-// Format detailed diagnostics only when the debug feature is enabled.
-macro_rules! error_message {
-    ($compact:literal | $format:literal $(, $arg:expr)* $(,)?) => {{
-        #[cfg(feature = "debug")]
-        { alloc::format!($format $(, $arg)*).into_boxed_str() }
-        #[cfg(not(feature = "debug"))]
-        {
-            let _ = || { $(let _ = &$arg;)* };
-            alloc::boxed::Box::<str>::from($compact)
-        }
-    }};
-}
-pub(crate) use error_message;
-
 pub(crate) mod visit {
     // Both visitors implement SIMD, so avoid the default visitor's dynamic SIMD fallback.
     macro_rules! visit_all_operators {
@@ -125,7 +111,7 @@ pub(crate) mod visit {
         (@atomic $op:ident [$($input:ident),*] => [$($output:ident),*] $visit:ident $width:literal) => {
             fn $visit(&mut self, memarg: wasmparser::MemArg) -> Self::Output {
                 if memarg.align != ($width as u32).trailing_zeros() as u8 {
-                    return Err(crate::ParseError::Other("invalid atomic alignment".into()));
+                    return Err(crate::ParseError::Other("invalid atomic alignment"));
                 }
                 let (address, memory) = self.memory_operand(memarg)?;
                 let is_64 = lowering_ops!(@atomic_is64 [$($input),*] [$($output),*]);

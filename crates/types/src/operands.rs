@@ -1,5 +1,4 @@
-//! Typed operands and their packed layouts.
-
+use crate::{LocalAddr, TypeAddr};
 use core::marker::PhantomData;
 
 /// An index into the operand lane used by `T`.
@@ -55,7 +54,6 @@ impl<T, const WIDTH: usize> core::fmt::Debug for OperandIdx<T, WIDTH> {
 macro_rules! read_field {
     ($self:ident, bool, $offset:expr) => {{ $self.bytes[$offset] != 0 }};
     ($self:ident, u8, $offset:expr) => {{ $self.bytes[$offset] }};
-    ($self:ident, idx128, $offset:expr) => {{ Operand128Idx::new(read_field!($self, u32, $offset)) }};
     ($self:ident, $kind:ident, $offset:expr) => {{
         const LEN: usize = core::mem::size_of::<$kind>();
         match <[u8; LEN]>::try_from(&$self.bytes[$offset..$offset + LEN]) {
@@ -70,7 +68,6 @@ macro_rules! read_field {
 
 macro_rules! write_field {
     ($self:ident, bool, $offset:expr, $value:expr) => {{ write_field!($self, u8, $offset, u8::from($value)) }};
-    ($self:ident, idx128, $offset:expr, $value:expr) => {{ write_field!($self, u32, $offset, $value.index) }};
     ($self:ident, $kind:ident, $offset:expr, $value:expr) => {{
         let value: $kind = $value;
         $self.write::<{ $offset }, _>(value.to_le_bytes())
@@ -104,7 +101,7 @@ macro_rules! define_operand {
 
             /// Replaces the jump target stored at the start of a retargetable operand.
             #[inline]
-            pub fn with_target(mut self, target: u32) -> Self {
+            pub(crate) fn with_target(mut self, target: u32) -> Self {
                 write_field!(self, u32, 0, target);
                 self
             }
@@ -163,15 +160,13 @@ macro_rules! packed_layout {
     ($operand:ident { $($field:ident: $kind:ident @ $offset:tt),+ $(,)? }) => {
         packed_layout!(@impl $operand, packed_layout!(@type $($kind),+); $($field: $kind @ $offset),+);
     };
-    (@type $kind:ident) => { packed_layout!(@field_type $kind) };
-    (@type $($kind:ident),+) => { ($(packed_layout!(@field_type $kind)),+) };
-    (@field_type idx128) => { Operand128Idx<[u8; 16]> };
-    (@field_type $kind:ident) => { $kind };
+    (@type $kind:ident) => { $kind };
+    (@type $($kind:ident),+) => { ($($kind),+) };
     (@impl $operand:ident, $layout:ty; $($field:ident: $kind:ident @ $offset:tt),+ $(,)?) => {
         impl $operand<$layout> {
             /// Packs the fields into a pool operand.
             #[inline]
-            pub fn new($($field: packed_layout!(@field_type $kind)),+) -> Self {
+            pub fn new($($field: $kind),+) -> Self {
                 let mut operand = Self::default();
                 $(write_field!(operand, $kind, $offset, $field);)+
                 operand
@@ -185,7 +180,7 @@ macro_rules! packed_layout {
     (@getter $field:ident: $kind:ident @ $offset:literal) => {
         #[doc = concat!("The `", stringify!($field), "` field.")]
         #[inline(always)]
-        pub fn $field(&self) -> packed_layout!(@field_type $kind) {
+        pub fn $field(&self) -> $kind {
             read_field!(self, $kind, $offset)
         }
     };
@@ -210,6 +205,165 @@ impl<T> Operand128Idx<T> {
     }
 }
 
+/// A pooled type and table index, with the selector's stack requirements.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct CallIndirectArg {
+    pub indices: Operand64Idx<(u32, u32)>,
+    pub flags: IndirectCallFlags,
+}
+
+/// An indirect call with both indices stored inline.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct CallIndirectInlineArg {
+    pub type_index: TypeAddr,
+    pub table_index: u8,
+    pub flags: IndirectCallFlags,
+}
+
+/// Packs table index width and argument reload into one byte so the inline
+/// operand fits in the instruction payload.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(transparent)]
+pub struct IndirectCallFlags(u8);
+
+impl IndirectCallFlags {
+    /// Records the table index width and whether it displaced an argument.
+    pub const fn new(index64: bool, reload_argument: bool) -> Self {
+        Self(index64 as u8 | ((reload_argument as u8) << 1))
+    }
+
+    /// Whether the table index is 64 bits wide.
+    pub const fn index64(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Whether to reload an argument from the table index lane.
+    pub const fn reload_argument(self) -> bool {
+        self.0 & 2 != 0
+    }
+}
+
+/// A function type and whether the reference displaced a 32-bit argument.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct CallRefArg {
+    pub type_index: TypeAddr,
+    pub reload_argument: bool,
+}
+
+/// An indexed memory argument and up to two local operands.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct MemoryLocalArg {
+    pub memory_arg_idx: Operand64Idx<CompactMemoryOperand>,
+    pub local1: u8,
+    pub local2: u8,
+}
+
+/// An indexed scalar memory operand with its statically known address width.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct MemoryArg {
+    pub memory_arg_idx: Operand128Idx<MemoryOperand>,
+    pub address64: bool,
+}
+
+/// An indexed memory argument and SIMD lane.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct MemoryLaneArg {
+    pub memory_arg_idx: Operand128Idx<MemoryOperand>,
+    pub lane: u8,
+}
+
+/// A 32-bit immediate and local operand that fit in an instruction payload.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct I32LocalArg {
+    pub value: i32,
+    pub local: LocalAddr,
+}
+
+/// A branch target and local operand that fit in an instruction payload.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct TargetLocalArg {
+    pub target_ip: u32,
+    pub local: LocalAddr,
+}
+
+/// An operation packed inline with an indexed operand.
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "archive",
+    serde(bound(serialize = "Op: Copy + serde::Serialize", deserialize = "Op: Copy + serde::de::DeserializeOwned",))
+)]
+#[repr(Rust, packed)]
+pub struct PackedOp<Op, T, const WIDTH: usize> {
+    pub op: Op,
+    pub index: OperandIdx<T, WIDTH>,
+}
+
+/// An operation packed with an index into the 64-bit operand lane.
+pub type PackedOp64<Op, T> = PackedOp<Op, T, 8>;
+
+/// An operation packed with an index into the 128-bit operand lane.
+pub type PackedOp128<Op, T> = PackedOp<Op, T, 16>;
+
+impl<Op: Copy, T, const WIDTH: usize> Copy for PackedOp<Op, T, WIDTH> {}
+
+impl<Op: Copy, T, const WIDTH: usize> Clone for PackedOp<Op, T, WIDTH> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Op: Copy + PartialEq, T, const WIDTH: usize> PartialEq for PackedOp<Op, T, WIDTH> {
+    fn eq(&self, other: &Self) -> bool {
+        let (op, index) = (self.op, self.index);
+        let (other_op, other_index) = (other.op, other.index);
+        op == other_op && index == other_index
+    }
+}
+
+impl<Op: Copy + Eq, T, const WIDTH: usize> Eq for PackedOp<Op, T, WIDTH> {}
+
+#[cfg(feature = "debug")]
+impl<Op: Copy + core::fmt::Debug, T, const WIDTH: usize> core::fmt::Debug for PackedOp<Op, T, WIDTH> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (op, index) = (self.op, self.index);
+        formatter.debug_struct("PackedOp").field("op", &op).field("index", &index).finish()
+    }
+}
+
+impl<Op, T, const WIDTH: usize> PackedOp<Op, T, WIDTH> {
+    /// Creates a packed operation from an operator and operand index.
+    #[inline]
+    pub const fn new(op: Op, index: OperandIdx<T, WIDTH>) -> Self {
+        Self { op, index }
+    }
+}
+
 packed_layout!(Operand64 { value: i64 @ 0 });
 packed_layout!(Operand64 { a: u32 @ 0, b: u32 @ 4 });
 packed_layout!(Operand64 { a: u16 @ 0, b: u32 @ 2 });
@@ -218,18 +372,20 @@ packed_layout!(Operand64 { a: u16 @ 0, b: u16 @ 2, c: u16 @ 4 });
 packed_layout!(Operand64 { a: u16 @ 0, b: u16 @ 2, c: u32 @ 4 });
 packed_layout!(Operand64 { a: u32 @ 0, b: i32 @ 4 });
 packed_layout!(Operand64 { a: u32 @ 0, b: u16 @ 4, c: u16 @ 6 });
-packed_layout!(Operand64 { a: u16 @ 0, b: idx128 @ 2 });
-packed_layout!(Operand64 { a: u32 @ 0, b: idx128 @ 4 });
-packed_layout!(Operand64 { a: u16 @ 0, b: u16 @ 2, c: idx128 @ 4 });
 packed_layout!(Operand128 { a: u16 @ 0, b: u64 @ 2 });
-packed_layout!(Operand128 { a: u32 @ 0, b: u64 @ 4 });
 packed_layout!(Operand128 { a: u16 @ 0, b: u16 @ 2, c: u64 @ 4 });
 packed_layout!(Operand128 { a: u32 @ 0, b: i64 @ 4 });
 packed_layout!(Operand128 { a: u32 @ 0, b: i32 @ 4, c: u16 @ 8 });
+packed_layout!(Operand128 { a: u32 @ 0, b: i64 @ 4, c: u16 @ 12 });
 
 packed_layout! {
     /// Identifies the packed full-width memory operand layout.
     Operand128, MemoryOperand { offset: u64 @ 0, memory: u32 @ 8 }
+}
+
+packed_layout! {
+    /// A compact pooled memory operand.
+    Operand64, CompactMemoryOperand { offset: u32 @ 0, memory: u16 @ 4, address64: bool @ 6 }
 }
 
 packed_layout! {
@@ -257,62 +413,25 @@ packed_layout! {
     Operand128, LocalUpdateCmpOperand { target: u32 @ 0, value: i32 @ 4, local: u16 @ 8, right: u16 @ 10 }
 }
 
-/// Identifies the packed compact memory operand layout.
-pub enum CompactMemoryOperand {}
-
-impl Operand64<CompactMemoryOperand> {
-    /// Creates a compact memory operand.
-    #[inline]
-    pub fn new(offset: u32, memory: u16) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, offset);
-        write_field!(operand, u16, 4, memory);
-        operand
-    }
-
-    /// Packs a full-width memory operand if its offset and memory index fit.
-    #[inline]
-    pub fn try_from_memory(memory: Operand128<MemoryOperand>, address64: bool) -> Option<Self> {
-        let offset = u32::try_from(memory.offset()).ok()?;
-        let index = u16::try_from(memory.memory()).ok()?;
-        Some(Self::new(offset, index).with_address64(address64))
-    }
-
-    /// Records the statically known address width without growing the compact operand.
-    #[inline]
-    pub fn with_address64(mut self, address64: bool) -> Self {
-        write_field!(self, u8, 6, u8::from(address64));
-        self
-    }
-
-    /// Whether the address comes from the 64-bit scalar lane.
-    #[inline(always)]
-    pub fn address64(&self) -> bool {
-        read_field!(self, u8, 6) != 0
-    }
-
-    /// Returns the static byte offset.
-    #[inline(always)]
-    pub fn offset(&self) -> u32 {
-        read_field!(self, u32, 0)
-    }
-
-    /// Returns the module-local memory index.
-    #[inline(always)]
-    pub fn memory(&self) -> u16 {
-        read_field!(self, u16, 4)
-    }
-}
-
 impl Operand128<[u8; 16]> {
+    /// Packs the full byte array as an operand.
     #[inline]
     pub fn new(value: [u8; 16]) -> Self {
         Self { bytes: value, marker: PhantomData }
     }
 
+    /// The stored byte array.
     #[inline(always)]
     pub fn value(&self) -> [u8; 16] {
         self.bytes
+    }
+}
+
+impl Operand64<CompactMemoryOperand> {
+    /// Packs a full-width memory operand if its offset and index fit.
+    #[inline]
+    pub fn try_from_memory(memory: Operand128<MemoryOperand>, address64: bool) -> Option<Self> {
+        Some(Self::new(u32::try_from(memory.offset()).ok()?, u16::try_from(memory.memory()).ok()?, address64))
     }
 }
 
@@ -320,4 +439,5 @@ const _: () = {
     assert!(core::mem::size_of::<Operand64Idx<i64>>() == 4);
     assert!(core::mem::size_of::<Operand64>() == 8);
     assert!(core::mem::size_of::<Operand128>() == 16);
+    assert!(core::mem::size_of::<MemoryLocalArg>() == 6);
 };

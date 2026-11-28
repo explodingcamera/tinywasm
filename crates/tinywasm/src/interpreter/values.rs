@@ -2,10 +2,22 @@ use super::num;
 use super::stack::{CallFrame, ValueStack};
 use crate::store::Globals;
 use crate::{Error, Result, Store, WasmValue, interpreter::simd::Value128};
-use tinywasm_types::{BinOp, BinOp128, CmpOp, GlobalAddr, LocalAddr, WasmType};
+use tinywasm_types::{BinOp, CmpOp, GlobalAddr, LocalAddr, WasmType};
 
 pub(crate) type Value32 = u32;
 pub(crate) type Value64 = u64;
+
+/// Raw scalar argument and result tops at call boundaries.
+///
+/// Vector tops remain on the value stack to keep this common call payload small.
+/// Reference bits must be decoded into rooted host values before invoking a callback.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScalarValues {
+    /// Raw bits of the signature's last 32-bit value, or unused when absent.
+    pub(crate) acc32: u32,
+    /// Raw bits of the signature's last 64-bit value, or unused when absent.
+    pub(crate) acc64: u64,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 /// Packed internal representation of a WebAssembly reference.
@@ -105,21 +117,24 @@ impl RuntimeValue {
     }
 }
 
-/// Typed access to values in their physical [`ValueStack`] and [`Globals`] lanes.
+/// Access to locals, globals, and materialized stack values.
 pub(crate) trait InternalValue: Copy + Default {
     fn stack_push(stack: &mut ValueStack, value: Self);
     fn stack_pop(stack: &mut ValueStack) -> Self;
     fn stack_peek(stack: &ValueStack) -> Self;
     fn stack_update(stack: &mut ValueStack, f: impl FnOnce(Self) -> Self) -> Self;
-    fn stack_select(stack: &mut ValueStack);
     fn local_get(stack: &ValueStack, frame: &CallFrame, index: LocalAddr) -> Self;
-    fn local_push(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr);
     fn local_set(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr, value: Self);
-    fn local_update(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr, f: impl FnOnce(Self) -> Self) -> Self;
     fn local_copy(stack: &mut ValueStack, frame: &CallFrame, from: LocalAddr, to: LocalAddr);
     fn global_get(globals: &Globals, addr: GlobalAddr) -> Self;
     fn global_set(globals: &mut Globals, addr: GlobalAddr, value: Self);
-    fn global_update(globals: &mut Globals, addr: GlobalAddr, f: impl FnOnce(Self) -> Self) -> Self;
+
+    #[inline(always)]
+    fn local_update(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr, f: impl FnOnce(Self) -> Self) -> Self {
+        let value = f(Self::local_get(stack, frame, index));
+        Self::local_set(stack, frame, index, value);
+        value
+    }
 }
 
 macro_rules! impl_internalvalue {
@@ -140,30 +155,10 @@ macro_rules! impl_internalvalue {
                 }
 
                 #[inline(always)]
-                fn local_push(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr) {
-                    stack.$stack.push_copy(frame.locals_base.$stack_base as usize + index as usize);
-                }
-
-                #[inline(always)]
                 fn local_set(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr, value: Self) {
                     let $to_stack_v = value;
                     let abs_index = frame.locals_base.$stack_base as usize + index as usize;
                     stack.$stack.set(abs_index, $to_stack);
-                }
-
-                #[inline(always)]
-                fn local_update(
-                    stack: &mut ValueStack,
-                    frame: &CallFrame,
-                    index: LocalAddr,
-                    f: impl FnOnce(Self) -> Self,
-                ) -> Self {
-                    let abs_index = frame.locals_base.$stack_base as usize + index as usize;
-                    let $from_stack_v = *stack.$stack.get(abs_index);
-                    let value = f($from_stack);
-                    let $to_stack_v = value;
-                    stack.$stack.set(abs_index, $to_stack);
-                    value
                 }
 
                 #[inline(always)]
@@ -183,15 +178,6 @@ macro_rules! impl_internalvalue {
                 fn global_set(globals: &mut Globals, addr: GlobalAddr, value: Self) {
                     let $to_stack_v = value;
                     globals.$global_set(addr, $to_stack);
-                }
-
-                #[inline(always)]
-                fn global_update(globals: &mut Globals, addr: GlobalAddr, f: impl FnOnce(Self) -> Self) -> Self {
-                    let $from_stack_v = globals.$global_get(addr);
-                    let value = f($from_stack);
-                    let $to_stack_v = value;
-                    globals.$global_set(addr, $to_stack);
-                    value
                 }
 
                 #[inline(always)]
@@ -222,16 +208,6 @@ macro_rules! impl_internalvalue {
                     value
                 }
 
-                #[inline(always)]
-                fn stack_select(stack: &mut ValueStack) {
-                    let cond = stack.stack_32.pop() as i32;
-                    let val2 = stack.$stack.pop();
-
-                    if cond == 0 {
-                        let val1 = stack.$stack.len() - 1;
-                        stack.$stack.set(val1, val2);
-                    }
-                }
             }
         )*
     };
@@ -306,20 +282,6 @@ macro_rules! impl_value_ops {
 
 impl_value_ops!(Value32, i32, f32);
 impl_value_ops!(Value64, i64, f64);
-
-impl BinOpExt<Value128> for BinOp128 {
-    #[inline(always)]
-    fn exec(self, lhs: Value128, rhs: Value128) -> Value128 {
-        match self {
-            BinOp128::And => lhs.v128_and(rhs),
-            BinOp128::AndNot => lhs.v128_andnot(rhs),
-            BinOp128::Or => lhs.v128_or(rhs),
-            BinOp128::Xor => lhs.v128_xor(rhs),
-            BinOp128::I64x2Add => lhs.i64x2_add(rhs),
-            BinOp128::I64x2Mul => lhs.i64x2_mul(rhs),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
