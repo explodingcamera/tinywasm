@@ -13,6 +13,8 @@ pub(crate) struct FunctionLoweringContext {
     pub(crate) ty_idx: u32,
     /// Module function index, including imported functions.
     pub(crate) self_func_addr: u32,
+    /// Number of imports at the start of the module's function index space.
+    pub(crate) imported_func_count: u32,
     /// Result counts in each physical value lane.
     pub(crate) function_results: ValueCounts,
 }

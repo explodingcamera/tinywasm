@@ -739,6 +739,8 @@ define_instructions! {
     I64StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
     I64LoadLocalTee(MemoryLocalArg) => [-> S64] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard I64LoadLocalSet,
     I64LoadLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Inline(arg.local2 as u16)],
+    CallLocal(FuncAddr), // Ordinal among defined functions, excluding imports.
+    ReturnCallLocal(FuncAddr), // Ordinal among defined functions, excluding imports.
 }
 
 const _: () = assert!(core::mem::size_of::<Instruction>() == 8);

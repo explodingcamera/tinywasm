@@ -14,9 +14,12 @@
   (import "leaf" "throw" (func $throw))
   (memory 1)
   (data (i32.const 0) "\07")
+  (func $read-local (result i32) (i32.load (i32.const 0)))
   (func (export "normal") (result i32)
-    (i32.add (call $read) (i32.load (i32.const 0))))
-  (func (export "tail") (result i32) (return_call $read))
+    (i32.add (call $read) (call $read-local)))
+  (func $tail-read (param i32) (result i32) (local i64)
+    (i32.add (call $read) (local.get 0)))
+  (func (export "tail") (result i32) (return_call $tail-read (i32.const 0)))
   (func (export "throw") (return_call $throw))
 )
 (register "middle" $middle)
@@ -45,3 +48,13 @@
 (assert_return (invoke "tail") (i32.const 45))
 (assert_return (invoke "catch-normal") (i32.const 3))
 (assert_return (invoke "catch-tail") (i32.const 3))
+
+;; A self-tail call must reset non-parameter locals when reusing a frame.
+(module
+  (func $run (export "self-tail") (param $n i32) (param $arg i64) (result i64)
+    (local $scratch i64)
+    (if (i32.eqz (local.get $n))
+      (then (return (i64.add (local.get $arg) (local.get $scratch)))))
+    (local.set $scratch (i64.const 99))
+    (return_call $run (i32.const 0) (local.get $arg))))
+(assert_return (invoke "self-tail" (i32.const 1) (i64.const 42)) (i64.const 42))

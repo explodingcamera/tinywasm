@@ -105,6 +105,7 @@ pub(crate) struct Emitter {
     select: bool,
     values: ValueTracker,
     self_func_addr: u32,
+    imported_func_count: u32,
     return_instruction: Instruction,
     results: ValueCounts,
     pending_jump: Option<LabelId>,
@@ -132,6 +133,7 @@ impl Emitter {
             select: options.optimize(),
             values: ValueTracker::default(),
             self_func_addr: context.self_func_addr,
+            imported_func_count: context.imported_func_count,
             return_instruction,
             results: context.function_results,
             pending_jump: None,
@@ -208,8 +210,14 @@ impl Emitter {
         self.values.prepare_call(inputs, &mut self.instructions);
         let instruction = match instruction {
             Instruction::Call(address) if self.select && address == self.self_func_addr => Instruction::CallSelf,
+            Instruction::Call(address) if self.select && address >= self.imported_func_count => {
+                Instruction::CallLocal(address - self.imported_func_count)
+            }
             Instruction::ReturnCall(address) if self.select && address == self.self_func_addr => {
                 Instruction::ReturnCallSelf
+            }
+            Instruction::ReturnCall(address) if self.select && address >= self.imported_func_count => {
+                Instruction::ReturnCallLocal(address - self.imported_func_count)
             }
             _ => instruction,
         };

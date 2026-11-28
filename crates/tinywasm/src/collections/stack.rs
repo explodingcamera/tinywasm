@@ -142,7 +142,9 @@ impl<T: Copy + Default> StackLane<T> {
             crate::invariant_violated();
         }
         let keep = (self.top - n).min(end_keep);
-        self.slots.copy_within(self.top - keep..self.top, n);
+        if keep != 0 {
+            self.slots.copy_within(self.top - keep..self.top, n);
+        }
         self.top = n + keep;
     }
 

@@ -662,7 +662,7 @@ impl<'store> Executor<'store> {
         arguments: ScalarValues,
     ) -> ExecResult<ExecFlow> {
         if !self.code.funcs.is_host(func_addr) {
-            return self.exec_call_wasm::<TAIL>(func_addr, return_instr_ptr, arguments);
+            return self.exec_call_wasm::<TAIL, false>(func_addr, return_instr_ptr, arguments);
         }
         let mut caller = self.cf;
         caller.instr_ptr = return_instr_ptr;
@@ -675,6 +675,17 @@ impl<'store> Executor<'store> {
         self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
         let addr = self.module.resolve_func_addr(v);
         self.exec_call_resolved::<false>(addr, return_instr_ptr, arguments)
+    }
+
+    fn exec_call_local<const TAIL: bool>(
+        &mut self,
+        ordinal: FuncAddr,
+        return_instr_ptr: usize,
+        arguments: ScalarValues,
+    ) -> ExecResult<ExecFlow> {
+        self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
+        let addr = self.module.resolve_local_func_addr(ordinal);
+        self.exec_call_wasm::<TAIL, true>(addr, return_instr_ptr, arguments)
     }
 
     fn exec_return_call_direct(&mut self, v: u32, arguments: ScalarValues) -> ExecResult<ExecFlow> {
@@ -694,18 +705,15 @@ impl<'store> Executor<'store> {
         Ok(())
     }
 
-    fn exec_return_call_self(&mut self, arguments: ScalarValues) -> ExecResult<()> {
+    fn exec_return_call_self(&mut self, arguments: ScalarValues) {
         self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
         self.materialize_arguments(self.func.params, arguments);
 
-        let locals_base = self.value_stack.replace_locals(
-            self.cf.locals_base,
-            &self.func.params,
-            &self.func.locals,
-            &self.func.max_stack,
-        )?;
-        self.cf = CallFrame::new(self.cf.func_addr, locals_base, self.func.locals);
-        Ok(())
+        // The current frame already reserved the same locals and operand space.
+        self.value_stack
+            .enter_tail_locals::<true>(self.cf.locals_base, &self.func.params, &self.func.locals, &self.func.max_stack)
+            .unwrap_invariant();
+        self.cf.instr_ptr = 0;
     }
 
     fn exec_call_indirect<const TAIL: bool>(
@@ -772,7 +780,7 @@ impl<'store> Executor<'store> {
     }
 
     #[inline(always)]
-    fn exec_call_wasm<const TAIL: bool>(
+    fn exec_call_wasm<const TAIL: bool, const LOCAL: bool>(
         &mut self,
         func_addr: FuncAddr,
         return_instr_ptr: usize,
@@ -782,14 +790,20 @@ impl<'store> Executor<'store> {
         let (params, locals, max_stack) = (func.params, func.locals, func.max_stack);
         self.materialize_arguments(params, arguments);
         let locals_base = if TAIL {
-            self.value_stack.replace_locals(self.cf.locals_base, &params, &locals, &max_stack)?
+            self.value_stack.enter_tail_locals::<false>(self.cf.locals_base, &params, &locals, &max_stack)?
         } else {
             self.call_stack.reserve_frame()?;
             let locals_base = self.value_stack.enter_locals(&params, &locals, &max_stack)?;
             self.call_stack.push(self.cf, return_instr_ptr);
             locals_base
         };
-        self.switch_to_frame(CallFrame::new(func_addr, locals_base, locals));
+        let frame = CallFrame::new(func_addr, locals_base, locals);
+        if LOCAL {
+            self.cf = frame;
+            self.func = func;
+        } else {
+            self.switch_to_frame(frame);
+        }
         Ok(ExecFlow::Jump(0))
     }
 
@@ -885,6 +899,9 @@ impl<'store> Executor<'store> {
         let previous = self.cf.instr_ptr.checked_sub(1).and_then(|ip| self.instructions().get(ip));
         let type_addr = match previous {
             Some(Instruction::Call(index)) => self.code.funcs.type_addr(self.module.resolve_func_addr(*index)),
+            Some(Instruction::CallLocal(index)) => {
+                self.code.funcs.type_addr(self.module.resolve_local_func_addr(*index))
+            }
             Some(Instruction::CallSelf) => self.code.funcs.type_addr(self.cf.func_addr),
             Some(Instruction::CallIndirect(arg)) => {
                 self.module.resolve_type_addr(arg.indices.resolve(&self.func.data).a())

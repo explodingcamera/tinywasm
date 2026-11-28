@@ -87,16 +87,18 @@ impl ValueStack {
         Ok(base)
     }
 
-    /// Prepares a tail call's final layout before moving arguments out of the current frame.
+    /// Moves tail-call arguments into the target frame and zeros its non-parameter locals.
+    /// Reuse the reservation only when restarting the current function in the same frame.
     #[inline]
-    pub(crate) fn replace_locals(
+    pub(crate) fn enter_tail_locals<const REUSE_RESERVATION: bool>(
         &mut self,
         base: StackBase,
         params: &ValueCounts,
         locals: &ValueCounts,
         max_stack: &ValueCounts,
     ) -> Result<StackBase, Trap> {
-        let end = self.prepare_locals(base, locals, max_stack)?;
+        let end =
+            if REUSE_RESERVATION { base.with_locals(*locals) } else { self.prepare_locals(base, locals, max_stack)? };
         self.truncate_keep_counts(base, *params);
         self.initialize_locals(end);
         Ok(base)
@@ -199,7 +201,7 @@ mod tests {
             let params = ValueCounts { c32: 1, c64: 1, c128: 1 };
             let locals = ValueCounts { c32: 3, c64: 3, c128: 3 };
             let result = if tail {
-                stack.replace_locals(StackBase::default(), &params, &locals, &params)
+                stack.enter_tail_locals::<false>(StackBase::default(), &params, &locals, &params)
             } else {
                 stack.enter_locals(&params, &locals, &params)
             };
@@ -221,7 +223,7 @@ mod tests {
         let base = StackBase { s32: 1, s64: 1, s128: 1 };
         let params = ValueCounts { c32: 1, c64: 1, c128: 1 };
         let locals = ValueCounts { c32: 3, c64: 3, c128: 3 };
-        stack.replace_locals(base, &params, &locals, &params).unwrap();
+        stack.enter_tail_locals::<false>(base, &params, &locals, &params).unwrap();
         assert_eq!(stack.stack_32.as_slice(), [11, 33, 0, 0]);
         assert_eq!(stack.stack_64.as_slice(), [11, 33, 0, 0]);
         assert_eq!(

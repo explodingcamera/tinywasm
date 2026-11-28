@@ -67,6 +67,7 @@ fn process_function_job(
             .checked_add(job.ordinal)
             .and_then(|idx| u32::try_from(idx).ok())
             .ok_or(ParseError::Other("function index is too large"))?,
+        imported_func_count: imported_func_count as u32,
         function_results: job.results,
     };
     #[cfg(feature = "validate")]

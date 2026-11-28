@@ -387,6 +387,7 @@ impl<'a> ModuleReader<'a> {
                 .checked_add(ordinal)
                 .and_then(|idx| u32::try_from(idx).ok())
                 .ok_or(ParseError::Other("function index is too large"))?,
+            imported_func_count: self.imported_func_count as u32,
             function_results: self.code_results[ordinal],
         };
         let metadata = self.translation_metadata();

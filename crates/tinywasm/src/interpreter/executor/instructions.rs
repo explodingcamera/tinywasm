@@ -181,6 +181,7 @@ macro_rules! instruction_handlers {
             },
             SelectMulti(counts) => executor.value_stack.select_multi(*counts),
             Call(v) => dispatch_flow!(executor.exec_call_direct(*v, instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
+            CallLocal(v) => dispatch_flow!(executor.exec_call_local::<false>(*v, instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
             CallSelf => dispatch_flow!({ executor.exec_call_self(instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?; ExecFlow::Jump(0) }),
             CallIndirect(arg) => {
                 let indices = executor.operand64(arg.indices);
@@ -189,7 +190,8 @@ macro_rules! instruction_handlers {
             CallIndirectInline(arg) => dispatch_flow!(executor.exec_call_indirect::<false>(arg.type_index, u32::from(arg.table_index), arg.flags, instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
             CallRef(ty) => dispatch_flow!(executor.exec_call_ref::<false>(*ty, instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
             ReturnCall(v) => dispatch_flow!(executor.exec_return_call_direct(*v, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
-            ReturnCallSelf => dispatch_flow!({ executor.exec_return_call_self(ScalarValues { acc32: *acc32, acc64: *acc64 })?; ExecFlow::Jump(0) }),
+            ReturnCallLocal(v) => dispatch_flow!(executor.exec_call_local::<true>(*v, 0, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
+            ReturnCallSelf => dispatch_flow!({ executor.exec_return_call_self(ScalarValues { acc32: *acc32, acc64: *acc64 }); ExecFlow::Jump(0) }),
             ReturnCallIndirect(arg) => {
                 let indices = executor.operand64(arg.indices);
                 dispatch_flow!(executor.exec_call_indirect::<true>(indices.a(), indices.b(), arg.flags, 0, ScalarValues { acc32: *acc32, acc64: *acc64 })?);

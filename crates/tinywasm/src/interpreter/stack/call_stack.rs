@@ -83,6 +83,18 @@ pub(crate) struct StackBase {
     pub(crate) s128: u32,
 }
 
+impl StackBase {
+    /// Returns the operand base of an already reserved frame.
+    #[inline]
+    pub(super) fn with_locals(self, locals: ValueCounts) -> Self {
+        Self {
+            s32: self.s32 + u32::from(locals.c32),
+            s64: self.s64 + u32::from(locals.c64),
+            s128: self.s128 + u32::from(locals.c128),
+        }
+    }
+}
+
 impl CallFrame {
     pub(crate) fn new(func_addr: FuncAddr, locals_base: StackBase, stack_offset: ValueCounts) -> Self {
         Self { instr_ptr: 0, func_addr, locals_base, stack_offset }
@@ -90,11 +102,7 @@ impl CallFrame {
 
     #[inline]
     pub(crate) fn stack_base(&self) -> StackBase {
-        StackBase {
-            s32: self.locals_base.s32 + self.stack_offset.c32 as u32,
-            s64: self.locals_base.s64 + self.stack_offset.c64 as u32,
-            s128: self.locals_base.s128 + self.stack_offset.c128 as u32,
-        }
+        self.locals_base.with_locals(self.stack_offset)
     }
 }
 

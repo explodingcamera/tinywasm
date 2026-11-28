@@ -4,6 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 #[cfg(feature = "state")]
 use core::any::{Any, TypeId};
 use core::hint::cold_path;
+use core::ops::Range;
 use tinywasm_types::*;
 
 use crate::func::{FromWasmValues, HostFunction};
@@ -521,7 +522,7 @@ impl Store {
         owner: ModuleInstanceId,
         module_type_idxs: &[TypeAddr],
         type_addrs: &[TypeAddr],
-    ) -> impl ExactSizeIterator<Item = FuncAddr> {
+    ) -> Range<FuncAddr> {
         debug_assert_eq!(funcs.len(), module_type_idxs.len());
         let funcs =
             funcs.iter().cloned().zip(module_type_idxs).map(|(func, &type_idx)| (type_addrs[type_idx as usize], func));
