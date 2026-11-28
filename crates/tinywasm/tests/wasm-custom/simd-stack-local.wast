@@ -1,4 +1,7 @@
 (module
+  (func (export "rotate") (param v128 v128) (result v128) (local v128)
+    (v128.or (i64x2.shl (local.tee 2 (v128.xor (local.get 0) (local.get 1))) (i32.const 8))
+             (i64x2.shr_u (local.get 2) (i32.const 56))))
   (memory 1)
   (memory $wide i64 1)
   (func (export "memory32") (param i32 v128) (result i32 i64 v128)
@@ -91,3 +94,6 @@
 )
 (assert_trap (invoke "memory32" (i32.const 65521) (v128.const i32x4 0 0 0 0)) "out of bounds memory access")
 (assert_trap (invoke "memory64" (i64.const -1) (v128.const i32x4 0 0 0 0)) "out of bounds memory access")
+(assert_return
+  (invoke "rotate" (v128.const i64x2 0x123456789abcdef0 0xfedcba9876543210) (v128.const i64x2 0 0))
+  (v128.const i64x2 0x3456789abcdef012 0xdcba9876543210fe))

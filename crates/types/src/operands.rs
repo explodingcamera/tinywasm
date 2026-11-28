@@ -1,4 +1,4 @@
-use crate::{LocalAddr, TypeAddr};
+use crate::{BinOp, LocalAddr, TypeAddr};
 use core::marker::PhantomData;
 
 /// An index into the operand lane used by `T`.
@@ -272,6 +272,27 @@ pub struct MemoryLocalArg {
     pub local2: u8,
 }
 
+/// A wasm32 memory-zero load with an inline local and small offset.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct MemoryLocalCompactArg {
+    pub local: LocalAddr,
+    pub offset: u16,
+}
+
+/// A 32-bit operation with an inline local and full-width immediate.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct BinOpLocalCompact32 {
+    pub op: BinOp,
+    pub local: u8,
+    pub value: u32,
+}
+
 /// An indexed scalar memory operand with its statically known address width.
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
@@ -370,6 +391,7 @@ packed_layout!(Operand64 { a: u16 @ 0, b: u32 @ 2 });
 packed_layout!(Operand64 { a: u32 @ 0, b: u16 @ 4 });
 packed_layout!(Operand64 { a: u16 @ 0, b: u16 @ 2, c: u16 @ 4 });
 packed_layout!(Operand64 { a: u16 @ 0, b: u16 @ 2, c: u32 @ 4 });
+packed_layout!(Operand64 { a: u8 @ 0, b: u16 @ 1, c: u32 @ 3 });
 packed_layout!(Operand64 { a: u32 @ 0, b: i32 @ 4 });
 packed_layout!(Operand64 { a: u32 @ 0, b: u16 @ 4, c: u16 @ 6 });
 packed_layout!(Operand128 { a: u16 @ 0, b: u64 @ 2 });
@@ -413,6 +435,27 @@ packed_layout! {
     Operand128, LocalUpdateCmpOperand { target: u32 @ 0, value: i32 @ 4, local: u16 @ 8, right: u16 @ 10 }
 }
 
+packed_layout! {
+    /// Identifies a packed 64-bit local/constant update, comparison, and branch operand.
+    Operand128, LocalUpdateCmpOperand64 { target: u32 @ 0, value: i64 @ 4, local: u16 @ 12, right: u16 @ 14 }
+}
+
+packed_layout! {
+    /// Identifies a local/local operation written to a local and compared with another local.
+    Operand128, LocalBinOpCmpOperand { target: u32 @ 0, left: u16 @ 4, right: u16 @ 6, destination: u16 @ 8, compared: u16 @ 10 }
+}
+
+packed_layout! {
+    /// Identifies a local/constant expression compared with a constant branch operand.
+    Operand128, LocalExprCmpOperand { target: u32 @ 0, local: u16 @ 4, value: u32 @ 6, right: i32 @ 10 }
+}
+
+/// Identifies a packed local-address load, local tee, and branch operand.
+pub enum MemoryLocalJumpOperand {}
+
+/// Identifies a local-address memory update with source and saved-value locals.
+pub enum MemoryUpdateOperand {}
+
 impl Operand128<[u8; 16]> {
     /// Packs the full byte array as an operand.
     #[inline]
@@ -435,9 +478,70 @@ impl Operand64<CompactMemoryOperand> {
     }
 }
 
+impl Operand128<MemoryUpdateOperand> {
+    /// Creates an update operand, `old_local` is used only by replacement updates.
+    #[inline]
+    pub fn new(memory: Operand64<CompactMemoryOperand>, address: u8, value: LocalAddr, old_local: LocalAddr) -> Self {
+        let mut operand = Self::default();
+        operand.bytes[..8].copy_from_slice(&memory.bytes);
+        write_field!(operand, u8, 8, address);
+        write_field!(operand, u16, 9, value);
+        write_field!(operand, u16, 11, old_local);
+        operand
+    }
+
+    /// The inline compact memory operand.
+    #[inline(always)]
+    pub fn memory(&self) -> Operand64<CompactMemoryOperand> {
+        Operand64::<i64>::new(read_field!(self, i64, 0)).cast()
+    }
+
+    /// The local holding the address.
+    #[inline(always)]
+    pub fn address(&self) -> u8 {
+        read_field!(self, u8, 8)
+    }
+
+    /// The local supplying the replacement or right-hand operand.
+    #[inline(always)]
+    pub fn value_local(&self) -> LocalAddr {
+        read_field!(self, u16, 9)
+    }
+
+    /// The local that receives the old word during replacement.
+    #[inline(always)]
+    pub fn old_local(&self) -> LocalAddr {
+        read_field!(self, u16, 11)
+    }
+}
+
+impl Operand128<MemoryLocalJumpOperand> {
+    /// Packs a branch target and the existing local-address load operands.
+    #[inline]
+    pub fn new(target: u32, arg: MemoryLocalArg) -> Self {
+        let mut operand = Self::default();
+        write_field!(operand, u32, 0, target);
+        write_field!(operand, u32, 4, arg.memory_arg_idx.index() as u32);
+        write_field!(operand, u8, 8, arg.local1);
+        write_field!(operand, u8, 9, arg.local2);
+        operand
+    }
+
+    /// The local-address load and tee operands.
+    #[inline(always)]
+    pub fn memory(&self) -> MemoryLocalArg {
+        MemoryLocalArg {
+            memory_arg_idx: Operand64Idx::new(read_field!(self, u32, 4)),
+            local1: read_field!(self, u8, 8),
+            local2: read_field!(self, u8, 9),
+        }
+    }
+}
+
 const _: () = {
     assert!(core::mem::size_of::<Operand64Idx<i64>>() == 4);
     assert!(core::mem::size_of::<Operand64>() == 8);
     assert!(core::mem::size_of::<Operand128>() == 16);
     assert!(core::mem::size_of::<MemoryLocalArg>() == 6);
+    assert!(core::mem::size_of::<BinOpLocalCompact32>() == 6);
 };

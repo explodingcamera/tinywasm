@@ -103,6 +103,8 @@ pub enum LocalDestination {
     Second128(Operand128Idx<(u16, u16, u64)>),
     /// The local following a target and 32-bit value in a branch-update operand.
     Third128(Operand128Idx<(u32, i32, u16)>),
+    /// The local following a target and full-width 64-bit value in a branch-update operand.
+    Third128Wide(Operand128Idx<(u32, i64, u16)>),
 }
 
 /// Value provenance and direct transfers used during instruction lowering.
@@ -167,6 +169,9 @@ macro_rules! instruction_form {
 
 macro_rules! instruction_effect {
     ($arg:ident) => { InstructionEffects::Boundary };
+    ($arg:ident, [stack $($input:ident),* -> $($output:ident)?]) => {
+        instruction_effect!($arg, [$($input),* -> $($output)?])
+    };
     ($arg:ident, [$($input:ident),* -> $($output:ident)?]) => {
         InstructionEffects::Operands {
             inputs: ValueLanes::EMPTY $(.with(ValueLane::$input))*,
@@ -191,6 +196,17 @@ macro_rules! instruction_effect {
             output: None,
         }
     };
+}
+
+macro_rules! instruction_input_counts {
+    ([stack $($input:ident),* -> $($output:ident)?]) => {
+        Some(ValueCounts {
+            c32: 0 $(+ matches!(ValueLane::$input, ValueLane::S32) as u16)*,
+            c64: 0 $(+ matches!(ValueLane::$input, ValueLane::S64) as u16)*,
+            c128: 0 $(+ matches!(ValueLane::$input, ValueLane::S128) as u16)*,
+        })
+    };
+    ($($effect:tt)?) => { None };
 }
 
 macro_rules! instruction_retarget {
@@ -218,7 +234,7 @@ macro_rules! instruction_retarget {
 
 macro_rules! define_instructions {
     ($($variant:ident $(($($field:ty),* $(,)?))? $({ $($name:ident: $named_field:ty),* $(,)? })? $(=> $effect:tt)?
-        $(@value $value_effect:tt)? $(@preserve $preserving:ident)? $(@discard $discarding:ident)? $(@target $target:tt)?),* $(,)?) => {
+        $(@value $value_effect:tt)? $(@preserve $preserving:ident)? $(@discard $discarding:ident)? $(@target $target:tt)? $(@loop $looping:ident)?),* $(,)?) => {
         /// A TinyWasm bytecode instruction.
         ///
         /// These instructions are an internal, version-specific representation and do not
@@ -267,6 +283,14 @@ macro_rules! define_instructions {
                 }
             }
 
+            /// Returns input counts, or `None` when unknown.
+            #[inline(always)]
+            pub const fn input_counts(&self) -> Option<ValueCounts> {
+                match self {
+                    $(Self::$variant { .. } => instruction_input_counts!($($effect)?),)*
+                }
+            }
+
             /// Returns declared value provenance without assuming a full operand-stack signature.
             #[inline(always)]
             pub const fn value_effect(&self) -> InstructionValueEffect {
@@ -304,6 +328,17 @@ macro_rules! define_instructions {
                 }
             }
 
+            /// Returns an equivalent form for a branch resolved to this instruction itself.
+            ///
+            /// Use only after confirming that the resolved target equals the source instruction index.
+            #[inline(always)]
+            pub const fn self_loop_form(&self) -> Option<Self> {
+                match *self {
+                    $(instruction_pattern!($variant, form $(($($field),*))?, value, first, second, third $(, $looping)?) =>
+                        instruction_form!(value, first, second, third $(; ($($field),*))? $(, $looping)?),)*
+                }
+            }
+
             /// Updates this instruction's declared branch target.
             ///
             /// Pooled target operands must be private to the instruction, not shared
@@ -334,7 +369,7 @@ define_instructions! {
     // Effects describe consumed/produced lane tops, not full Wasm signatures.
     // [->] preserves all cached lanes, omitted effects require a materialized boundary.
     // Load/store effects select their address lane from MemoryArg::address64.
-    // [...] lists all inputs, other annotations list cached tops.
+    // [stack ...] lists all inputs, other annotations list cached tops.
 
     // > Parametric Instructions
     // See <https://webassembly.github.io/spec/core/binary/instructions.html#parametric-instructions>
@@ -381,17 +416,17 @@ define_instructions! {
     // > Variable Instructions
     // See <https://webassembly.github.io/spec/core/binary/instructions.html#variable-instructions>
     GlobalGet32(GlobalAddr) => [-> S32], GlobalSet32(GlobalAddr) => [S32 ->] @value [NoLocalWrites],
-    LocalGet32(LocalAddr) => [-> S32] @value [Read(local) => ValueSource::Local(local)] @preserve LocalGet32Preserve,
-    LocalSet32(LocalAddr) => [S32 ->] @value [LocalStore(local) => ValueLane::S32, local],
-    LocalTee32(LocalAddr) => [S32 -> S32] @value [LocalStore(local) => ValueLane::S32, local] @discard LocalSet32,
+    LocalGet32(LocalAddr) => [stack -> S32] @value [Read(local) => ValueSource::Local(local)] @preserve LocalGet32Preserve,
+    LocalSet32(LocalAddr) => [stack S32 ->] @value [LocalStore(local) => ValueLane::S32, local],
+    LocalTee32(LocalAddr) => [stack S32 -> S32] @value [LocalStore(local) => ValueLane::S32, local] @discard LocalSet32,
     GlobalGet64(GlobalAddr) => [-> S64], GlobalSet64(GlobalAddr) => [S64 ->] @value [NoLocalWrites],
-    LocalGet64(LocalAddr) => [-> S64] @value [Read(local) => ValueSource::Local(local)] @preserve LocalGet64Preserve,
-    LocalSet64(LocalAddr) => [S64 ->] @value [LocalStore(local) => ValueLane::S64, local],
-    LocalTee64(LocalAddr) => [S64 -> S64] @value [LocalStore(local) => ValueLane::S64, local] @discard LocalSet64,
+    LocalGet64(LocalAddr) => [stack -> S64] @value [Read(local) => ValueSource::Local(local)] @preserve LocalGet64Preserve,
+    LocalSet64(LocalAddr) => [stack S64 ->] @value [LocalStore(local) => ValueLane::S64, local],
+    LocalTee64(LocalAddr) => [stack S64 -> S64] @value [LocalStore(local) => ValueLane::S64, local] @discard LocalSet64,
     GlobalGet128(GlobalAddr), GlobalSet128(GlobalAddr),
-    LocalGet128(LocalAddr) => [-> S128] @value [Read(local) => ValueSource::Local(local)] @preserve LocalGet128Preserve,
-    LocalSet128(LocalAddr) => [S128 ->] @value [LocalStore(local) => ValueLane::S128, local],
-    LocalTee128(LocalAddr) => [S128 -> S128] @value [LocalStore(local) => ValueLane::S128, local] @discard LocalSet128,
+    LocalGet128(LocalAddr) => [stack -> S128] @value [Read(local) => ValueSource::Local(local)] @preserve LocalGet128Preserve,
+    LocalSet128(LocalAddr) => [stack S128 ->] @value [LocalStore(local) => ValueLane::S128, local],
+    LocalTee128(LocalAddr) => [stack S128 -> S128] @value [LocalStore(local) => ValueLane::S128, local] @discard LocalSet128,
 
     // > Table Instructions
     // See <https://webassembly.github.io/spec/core/binary/instructions.html#table-instructions>
@@ -449,9 +484,9 @@ define_instructions! {
 
     // > Numeric Instructions
     // See <https://webassembly.github.io/spec/core/binary/instructions.html#numeric-instructions>
-    Const32(i32) => [-> S32] @value [Read(value) => ValueSource::Const32(value)] @preserve Const32Preserve,
-    Const64Imm(i32) => [-> S64] @value [Read(value) => ValueSource::Const64Imm(value)] @preserve Const64ImmPreserve,
-    Const64(Operand64Idx<i64>) => [-> S64] @value [Read(index) => ValueSource::Const64(index)] @preserve Const64Preserve,
+    Const32(i32) => [stack -> S32] @value [Read(value) => ValueSource::Const32(value)] @preserve Const32Preserve,
+    Const64Imm(i32) => [stack -> S64] @value [Read(value) => ValueSource::Const64Imm(value)] @preserve Const64ImmPreserve,
+    Const64(Operand64Idx<i64>) => [stack -> S64] @value [Read(index) => ValueSource::Const64(index)] @preserve Const64Preserve,
 
     // Comparisons
     I32Eqz => [S32 -> S32], I32Eq => [S32 -> S32], I32Ne => [S32 -> S32], I32LtS => [S32 -> S32], I32LtU => [S32 -> S32], I32GtS => [S32 -> S32], I32GtU => [S32 -> S32], I32LeS => [S32 -> S32], I32LeU => [S32 -> S32], I32GeS => [S32 -> S32], I32GeU => [S32 -> S32],
@@ -461,24 +496,24 @@ define_instructions! {
     F64Eq => [S64 -> S32], F64Ne => [S64 -> S32], F64Lt => [S64 -> S32], F64Gt => [S64 -> S32], F64Le => [S64 -> S32], F64Ge => [S64 -> S32],
 
     // Integer arithmetic
-    I32Clz => [S32 -> S32] @value [NoLocalWrites], I32Ctz => [S32 -> S32] @value [NoLocalWrites], I32Popcnt => [S32 -> S32] @value [NoLocalWrites],
-    I32Add => [S32 -> S32] @value [NoLocalWrites], I32Sub => [S32 -> S32] @value [NoLocalWrites], I32Mul => [S32 -> S32] @value [NoLocalWrites],
-    I32DivS => [S32 -> S32] @value [NoLocalWrites], I32DivU => [S32 -> S32] @value [NoLocalWrites], I32RemS => [S32 -> S32] @value [NoLocalWrites], I32RemU => [S32 -> S32] @value [NoLocalWrites],
-    I64Clz => [S64 -> S64] @value [NoLocalWrites], I64Ctz => [S64 -> S64] @value [NoLocalWrites], I64Popcnt => [S64 -> S64] @value [NoLocalWrites],
-    I64Add => [S64 -> S64] @value [NoLocalWrites], I64Sub => [S64 -> S64] @value [NoLocalWrites], I64Mul => [S64 -> S64] @value [NoLocalWrites],
-    I64DivS => [S64 -> S64] @value [NoLocalWrites], I64DivU => [S64 -> S64] @value [NoLocalWrites], I64RemS => [S64 -> S64] @value [NoLocalWrites], I64RemU => [S64 -> S64] @value [NoLocalWrites],
+    I32Clz => [stack S32 -> S32] @value [NoLocalWrites], I32Ctz => [stack S32 -> S32] @value [NoLocalWrites], I32Popcnt => [stack S32 -> S32] @value [NoLocalWrites],
+    I32Add => [stack S32, S32 -> S32] @value [NoLocalWrites], I32Sub => [stack S32, S32 -> S32] @value [NoLocalWrites], I32Mul => [stack S32, S32 -> S32] @value [NoLocalWrites],
+    I32DivS => [stack S32, S32 -> S32] @value [NoLocalWrites], I32DivU => [stack S32, S32 -> S32] @value [NoLocalWrites], I32RemS => [stack S32, S32 -> S32] @value [NoLocalWrites], I32RemU => [stack S32, S32 -> S32] @value [NoLocalWrites],
+    I64Clz => [stack S64 -> S64] @value [NoLocalWrites], I64Ctz => [stack S64 -> S64] @value [NoLocalWrites], I64Popcnt => [stack S64 -> S64] @value [NoLocalWrites],
+    I64Add => [stack S64, S64 -> S64] @value [NoLocalWrites], I64Sub => [stack S64, S64 -> S64] @value [NoLocalWrites], I64Mul => [stack S64, S64 -> S64] @value [NoLocalWrites],
+    I64DivS => [stack S64, S64 -> S64] @value [NoLocalWrites], I64DivU => [stack S64, S64 -> S64] @value [NoLocalWrites], I64RemS => [stack S64, S64 -> S64] @value [NoLocalWrites], I64RemU => [stack S64, S64 -> S64] @value [NoLocalWrites],
 
     // Bitwise
-    I32And => [S32 -> S32] @value [NoLocalWrites], I32Or => [S32 -> S32] @value [NoLocalWrites], I32Xor => [S32 -> S32] @value [NoLocalWrites],
-    I32Shl => [S32 -> S32] @value [NoLocalWrites], I32ShrS => [S32 -> S32] @value [NoLocalWrites], I32ShrU => [S32 -> S32] @value [NoLocalWrites], I32Rotl => [S32 -> S32] @value [NoLocalWrites], I32Rotr => [S32 -> S32] @value [NoLocalWrites],
-    I64And => [S64 -> S64] @value [NoLocalWrites], I64Or => [S64 -> S64] @value [NoLocalWrites], I64Xor => [S64 -> S64] @value [NoLocalWrites],
-    I64Shl => [S64 -> S64] @value [NoLocalWrites], I64ShrS => [S64 -> S64] @value [NoLocalWrites], I64ShrU => [S64 -> S64] @value [NoLocalWrites], I64Rotl => [S64 -> S64] @value [NoLocalWrites], I64Rotr => [S64 -> S64] @value [NoLocalWrites],
+    I32And => [stack S32, S32 -> S32] @value [NoLocalWrites], I32Or => [stack S32, S32 -> S32] @value [NoLocalWrites], I32Xor => [stack S32, S32 -> S32] @value [NoLocalWrites],
+    I32Shl => [stack S32, S32 -> S32] @value [NoLocalWrites], I32ShrS => [stack S32, S32 -> S32] @value [NoLocalWrites], I32ShrU => [stack S32, S32 -> S32] @value [NoLocalWrites], I32Rotl => [stack S32, S32 -> S32] @value [NoLocalWrites], I32Rotr => [stack S32, S32 -> S32] @value [NoLocalWrites],
+    I64And => [stack S64, S64 -> S64] @value [NoLocalWrites], I64Or => [stack S64, S64 -> S64] @value [NoLocalWrites], I64Xor => [stack S64, S64 -> S64] @value [NoLocalWrites],
+    I64Shl => [stack S64, S64 -> S64] @value [NoLocalWrites], I64ShrS => [stack S64, S64 -> S64] @value [NoLocalWrites], I64ShrU => [stack S64, S64 -> S64] @value [NoLocalWrites], I64Rotl => [stack S64, S64 -> S64] @value [NoLocalWrites], I64Rotr => [stack S64, S64 -> S64] @value [NoLocalWrites],
 
     // Floating Point
     F32Abs => [S32 -> S32], F32Neg => [S32 -> S32], F32Ceil => [S32 -> S32], F32Floor => [S32 -> S32], F32Trunc => [S32 -> S32], F32Nearest => [S32 -> S32], F32Sqrt => [S32 -> S32], F32Add => [S32 -> S32], F32Sub => [S32 -> S32], F32Mul => [S32 -> S32], F32Div => [S32 -> S32], F32Min => [S32 -> S32], F32Max => [S32 -> S32], F32Copysign => [S32 -> S32],
     F64Abs => [S64 -> S64], F64Neg => [S64 -> S64], F64Ceil => [S64 -> S64], F64Floor => [S64 -> S64], F64Trunc => [S64 -> S64], F64Nearest => [S64 -> S64], F64Sqrt => [S64 -> S64], F64Add => [S64 -> S64], F64Sub => [S64 -> S64], F64Mul => [S64 -> S64], F64Div => [S64 -> S64], F64Min => [S64 -> S64], F64Max => [S64 -> S64], F64Copysign => [S64 -> S64],
-    I32WrapI64 => [S64 -> S32] @value [NoLocalWrites], I32TruncF32S => [S32 -> S32], I32TruncF32U => [S32 -> S32], I32TruncF64S => [S64 -> S32], I32TruncF64U => [S64 -> S32], I32Extend8S => [S32 -> S32], I32Extend16S => [S32 -> S32],
-    I64Extend8S => [S64 -> S64], I64Extend16S => [S64 -> S64], I64Extend32S => [S64 -> S64], I64ExtendI32S => [S32 -> S64] @value [NoLocalWrites], I64ExtendI32U => [S32 -> S64] @value [NoLocalWrites], I64TruncF32S => [S32 -> S64], I64TruncF32U => [S32 -> S64], I64TruncF64S => [S64 -> S64], I64TruncF64U => [S64 -> S64],
+    I32WrapI64 => [stack S64 -> S32] @value [NoLocalWrites], I32TruncF32S => [S32 -> S32], I32TruncF32U => [S32 -> S32], I32TruncF64S => [S64 -> S32], I32TruncF64U => [S64 -> S32], I32Extend8S => [S32 -> S32], I32Extend16S => [S32 -> S32],
+    I64Extend8S => [S64 -> S64], I64Extend16S => [S64 -> S64], I64Extend32S => [S64 -> S64], I64ExtendI32S => [stack S32 -> S64] @value [NoLocalWrites], I64ExtendI32U => [stack S32 -> S64] @value [NoLocalWrites], I64TruncF32S => [S32 -> S64], I64TruncF32U => [S32 -> S64], I64TruncF64S => [S64 -> S64], I64TruncF64U => [S64 -> S64],
     F32ConvertI32S => [S32 -> S32], F32ConvertI32U => [S32 -> S32], F32ConvertI64S => [S64 -> S32], F32ConvertI64U => [S64 -> S32], F32DemoteF64 => [S64 -> S32],
     F64ConvertI32S => [S32 -> S64], F64ConvertI32U => [S32 -> S64], F64ConvertI64S => [S64 -> S64], F64ConvertI64U => [S64 -> S64], F64PromoteF32 => [S32 -> S64],
 
@@ -574,6 +609,7 @@ define_instructions! {
     LocalCopy32(LocalAddr, LocalAddr) => [->] @value [LocalWrite(_, local) => ValueLane::S32, LocalDestination::Inline(local)],
     LocalCopy64(LocalAddr, LocalAddr) => [->] @value [LocalWrite(_, local) => ValueLane::S64, LocalDestination::Inline(local)],
     LocalCopy128(LocalAddr, LocalAddr) => [->] @value [LocalWrite(_, local) => ValueLane::S128, LocalDestination::Inline(local)],
+    LocalCopyPair32(u8, u8, u8, u8) => [->], LocalCopyPair64(u8, u8, u8, u8) => [->],
     SetLocalConst32(I32LocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Inline(arg.local)],
     SetLocalConst64(PackedOp64<LocalAddr, i64>) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Inline(arg.op)],
     SetLocalConst128(PackedOp128<LocalAddr, [u8; 16]>) => [->] @value [LocalWrite(arg) => ValueLane::S128, LocalDestination::Inline(arg.op)],
@@ -582,23 +618,32 @@ define_instructions! {
     LocalGet128Preserve(LocalAddr) => [S128 -> S128], Const128ImmPreserve(u32) => [S128 -> S128], Const128Preserve(Operand128Idx<[u8; 16]>) => [S128 -> S128],
 
     // > Specialized arithmetic instructions
-    I32AddConst(i32) => [S32 -> S32] @value [NoLocalWrites], I64AddConst(Operand64Idx<i64>) => [S64 -> S64] @value [NoLocalWrites],
-    I32AndConst(i32) => [S32 -> S32] @value [NoLocalWrites], I32XorConst(i32) => [S32 -> S32] @value [NoLocalWrites], I32ShrUConst(i32) => [S32 -> S32] @value [NoLocalWrites],
-    I32AddLocal(LocalAddr) => [S32 -> S32] @value [NoLocalWrites], I32AddLocalConst(I32LocalArg) => [-> S32] @value [NoLocalWrites],
-    BinOpLocal32(BinOp, LocalAddr) => [S32 -> S32] @value [NoLocalWrites], BinOpLocal64(BinOp, LocalAddr) => [S64 -> S64] @value [NoLocalWrites],
-    BinOpConst32(BinOp, i32) => [S32 -> S32] @value [NoLocalWrites], BinOpConst64(PackedOp64<BinOp, i64>) => [S64 -> S64] @value [NoLocalWrites],
-    BinOpLocalLocal32(BinOp, LocalAddr, LocalAddr) => [-> S32] @value [NoLocalWrites], BinOpLocalLocal64(BinOp, LocalAddr, LocalAddr) => [-> S64] @value [NoLocalWrites],
-    BinOpLocalConst32(PackedOp64<BinOp, (u16, u32)>) => [-> S32] @value [NoLocalWrites], BinOpLocalConst64(PackedOp128<BinOp, (u16, u64)>) => [-> S64] @value [NoLocalWrites],
+    I32AddConst(i32) => [stack S32 -> S32] @value [NoLocalWrites], I64AddConst(Operand64Idx<i64>) => [stack S64 -> S64] @value [NoLocalWrites],
+    I32AndConst(i32) => [stack S32 -> S32] @value [NoLocalWrites], I32XorConst(i32) => [stack S32 -> S32] @value [NoLocalWrites], I32ShlConst(i32) => [stack S32 -> S32] @value [NoLocalWrites], I32ShrUConst(i32) => [stack S32 -> S32] @value [NoLocalWrites],
+    I32AddLocal(LocalAddr) => [stack S32 -> S32] @value [NoLocalWrites], I32AddLocalConst(I32LocalArg) => [stack -> S32] @value [NoLocalWrites],
+    I32AddLocalShl(LocalAddr, u8) => [S32 -> S32],
+    I32AddLocalAndShl(PackedOp64<u8, (u16, u32)>) => [S32 -> S32], I64AddLocalAndShl(PackedOp128<u8, (u16, u64)>) => [S64 -> S64],
+    BinOpLocal32(BinOp, LocalAddr) => [stack S32 -> S32] @value [NoLocalWrites], BinOpLocal64(BinOp, LocalAddr) => [stack S64 -> S64] @value [NoLocalWrites],
+    BinOpConst32(BinOp, i32) => [stack S32 -> S32] @value [NoLocalWrites], BinOpConst64(PackedOp64<BinOp, i64>) => [stack S64 -> S64] @value [NoLocalWrites],
+    BinOpLocalLocal32(BinOp, LocalAddr, LocalAddr) => [stack -> S32] @value [NoLocalWrites], BinOpLocalLocal64(BinOp, LocalAddr, LocalAddr) => [stack -> S64] @value [NoLocalWrites],
+    BinOpLocalConst32(PackedOp64<BinOp, (u16, u32)>) => [stack -> S32] @value [NoLocalWrites], BinOpLocalConst64(PackedOp128<BinOp, (u16, u64)>) => [stack -> S64] @value [NoLocalWrites],
+    BinOpLocalConstCompact32(BinOpLocalCompact32) => [stack -> S32] @value [NoLocalWrites],
+    BinOpLocalConstRhs32(PackedOp64<(BinOp, BinOp), (u16, u32)>) => [stack S32 -> S32] @value [NoLocalWrites],
+    BinOpLocalConstRhs64(PackedOp128<(BinOp, BinOp), (u16, u64)>) => [stack S64 -> S64] @value [NoLocalWrites],
+    BinOpLocalLocalRhs32(BinOp, BinOp, LocalAddr, LocalAddr) => [stack S32 -> S32] @value [NoLocalWrites],
+    BinOpLocalLocalRhs64(BinOp, BinOp, LocalAddr, LocalAddr) => [stack S64 -> S64] @value [NoLocalWrites],
     BinOpLocalSet32(BinOp, LocalAddr, LocalAddr) => [S32 ->] @value [LocalWrite(_, _, local) => ValueLane::S32, LocalDestination::Inline(local)],
+    BinOpLocalSet64(BinOp, LocalAddr, LocalAddr) => [S64 ->] @value [LocalWrite(_, _, local) => ValueLane::S64, LocalDestination::Inline(local)],
     BinOpLocalTee32(BinOp, LocalAddr, LocalAddr) => [S32 -> S32] @value [LocalResult(_, _, local) => LocalDestination::Inline(local)] @discard BinOpLocalSet32,
+    BinOpLocalTee64(BinOp, LocalAddr, LocalAddr) => [S64 -> S64] @value [LocalResult(_, _, local) => LocalDestination::Inline(local)] @discard BinOpLocalSet64,
     BinOpLocalLocalSet32(PackedOp64<BinOp, (u16, u16, u16)>) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Third64(arg.index)],
     BinOpLocalLocalSet64(PackedOp64<BinOp, (u16, u16, u16)>) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Third64(arg.index)],
-    BinOpLocalLocalTee32(PackedOp64<BinOp, (u16, u16, u16)>) => [-> S32] @value [LocalResult(arg) => LocalDestination::Third64(arg.index)] @discard BinOpLocalLocalSet32,
-    BinOpLocalLocalTee64(PackedOp64<BinOp, (u16, u16, u16)>) => [-> S64] @value [LocalResult(arg) => LocalDestination::Third64(arg.index)] @discard BinOpLocalLocalSet64,
+    BinOpLocalLocalTee32(PackedOp64<BinOp, (u16, u16, u16)>) => [stack -> S32] @value [LocalResult(arg) => LocalDestination::Third64(arg.index)] @discard BinOpLocalLocalSet32,
+    BinOpLocalLocalTee64(PackedOp64<BinOp, (u16, u16, u16)>) => [stack -> S64] @value [LocalResult(arg) => LocalDestination::Third64(arg.index)] @discard BinOpLocalLocalSet64,
     BinOpLocalConstSet32(PackedOp64<BinOp, (u16, u16, u32)>) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Second64(arg.index)],
     BinOpLocalConstSet64(PackedOp128<BinOp, (u16, u16, u64)>) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Second128(arg.index)],
-    BinOpLocalConstTee32(PackedOp64<BinOp, (u16, u16, u32)>) => [-> S32] @value [LocalResult(arg) => LocalDestination::Second64(arg.index)] @discard BinOpLocalConstSet32,
-    BinOpLocalConstTee64(PackedOp128<BinOp, (u16, u16, u64)>) => [-> S64] @value [LocalResult(arg) => LocalDestination::Second128(arg.index)] @discard BinOpLocalConstSet64,
+    BinOpLocalConstTee32(PackedOp64<BinOp, (u16, u16, u32)>) => [stack -> S32] @value [LocalResult(arg) => LocalDestination::Second64(arg.index)] @discard BinOpLocalConstSet32,
+    BinOpLocalConstTee64(PackedOp128<BinOp, (u16, u16, u64)>) => [stack -> S64] @value [LocalResult(arg) => LocalDestination::Second128(arg.index)] @discard BinOpLocalConstSet64,
     I32AddLocalSetConst(I32LocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Inline(arg.local)],
     I64AddLocalSetConst(PackedOp64<LocalAddr, i64>) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Inline(arg.op)],
     I32AndConstTee(I32LocalArg) => [S32 -> S32] @value [LocalResult(arg) => LocalDestination::Inline(arg.local)],
@@ -608,30 +653,55 @@ define_instructions! {
     I32MulAddLocal(LocalAddr) => [S32 ->], I64MulAddLocal(LocalAddr) => [S64 ->],
     F32MulAddLocal(LocalAddr) => [S32 ->], F64MulAddLocal(LocalAddr) => [S64 ->],
     I32Add3 => [S32 -> S32], I64Add3 => [S64 -> S64],
+    I32XorRotlConst(u8) => [stack S32, S32 -> S32] @value [NoLocalWrites],
+    I32XorLocalRotlConst(LocalAddr, u8) => [stack S32 -> S32] @value [NoLocalWrites],
+    I32XorLocalLocalRotlConst(LocalAddr, LocalAddr, u8) => [stack -> S32] @value [NoLocalWrites],
+    I64XorRotlConst(u8) => [stack S64, S64 -> S64] @value [NoLocalWrites],
+    I64XorLocalRotlConst(LocalAddr, u8) => [stack S64 -> S64] @value [NoLocalWrites],
+    I64XorLocalLocalRotlConst(LocalAddr, LocalAddr, u8) => [stack -> S64] @value [NoLocalWrites],
     CmpLocalLocal32(CmpOp, LocalAddr, LocalAddr) => [-> S32], CmpLocalLocal64(CmpOp, LocalAddr, LocalAddr) => [-> S32],
 
     // > Specialized branch instructions
     JumpIfLocalZero32(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip], JumpIfLocalNonZero32(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip],
     JumpIfLocalZero64(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip], JumpIfLocalNonZero64(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip],
     JumpCmpAccConst32(PackedOp64<CmpOp, (u32, i32)>) => [branch S32] @value [NoLocalWrites] @target [pool64 packed => packed.index], JumpCmpAccConst64(PackedOp128<CmpOp, (u32, i64)>) => [branch S64] @value [NoLocalWrites] @target [pool128 packed => packed.index],
+    JumpFCmpAccConst32(PackedOp64<(FloatCmpOp, bool), (u32, i32)>) => [branch S32] @value [NoLocalWrites] @target [pool64 packed => packed.index],
+    JumpFCmpAccConst64(PackedOp128<(FloatCmpOp, bool), (u32, i64)>) => [branch S64] @value [NoLocalWrites] @target [pool128 packed => packed.index],
     JumpCmpAccLocal32(PackedOp64<CmpOp, (u32, u16)>) => [branch S32] @value [NoLocalWrites] @target [pool64 packed => packed.index], JumpCmpAccLocal64(PackedOp64<CmpOp, (u32, u16)>) => [branch S64] @value [NoLocalWrites] @target [pool64 packed => packed.index],
     JumpCmpLocalConst32(PackedOp128<CmpOp, (u32, i32, u16)>) @value [NoLocalWrites] @target [pool128 packed => packed.index], JumpCmpLocalConst64(PackedOp128<CmpOp, (u32, i64, u16)>) @value [NoLocalWrites] @target [pool128 packed => packed.index],
     JumpCmpLocalLocal32(PackedOp64<CmpOp, (u32, u16, u16)>) @value [NoLocalWrites] @target [pool64 packed => packed.index], JumpCmpLocalLocal64(PackedOp64<CmpOp, (u32, u16, u16)>) @value [NoLocalWrites] @target [pool64 packed => packed.index],
+    BinOpLocalConstTestJump32(PackedOp128<BinOp, LocalUpdateOperand>) @target [pool128 packed => packed.index],
+    BinOpLocalLocalTestJump32(PackedOp64<(BinOp, bool), (u32, u16, u16)>) @target [pool64 packed => packed.index],
+    BinOpLocalConstJumpCmpConst32(PackedOp128<(BinOp, CmpOp), LocalExprCmpOperand>) @target [pool128 packed => packed.index],
     BinOpLocalConstSetJump32(PackedOp128<BinOp, LocalUpdateOperand>) @value [LocalWrite(packed) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(packed.index.index() as u32))] @target [pool128 packed => packed.index],
     BinOpLocalConstSetJumpCmpLocal32(PackedOp128<(BinOp, CmpOp), LocalUpdateCmpOperand>) @value [LocalWrite(packed) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(packed.index.index() as u32))] @target [pool128 packed => packed.index],
+    BinOpLocalConstSetJumpCmpLocal64(PackedOp128<(BinOp, CmpOp), LocalUpdateCmpOperand64>) @value [LocalWrite(packed) => ValueLane::S64, LocalDestination::Third128Wide(Operand128Idx::new(packed.index.index() as u32))] @target [pool128 packed => packed.index],
+    BinOpLocalLocalSetJumpCmpLocal32(PackedOp128<(BinOp, CmpOp), LocalBinOpCmpOperand>) @value [LocalWrite(packed) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(packed.index.index() as u32))] @target [pool128 packed => packed.index],
+    BinOpLocalLocalSetJumpCmpLocal64(PackedOp128<(BinOp, CmpOp), LocalBinOpCmpOperand>) @value [LocalWrite(packed) => ValueLane::S64, LocalDestination::Third128(Operand128Idx::new(packed.index.index() as u32))] @target [pool128 packed => packed.index],
     BinOpStackConstTeeLocalJump32(PackedOp128<BinOp, LocalUpdateOperand>) @target [pool128 packed => packed.index],
     BinOpGlobalConstSetJump32(PackedOp128<BinOp, GlobalUpdateOperand>) @target [pool128 packed => packed.index],
-    I32AddLocalSetConstJump(Operand128Idx<LocalUpdateOperand>) @value [LocalWrite(index) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(index.index() as u32))] @target [pool128 index => *index],
-    I32AddStackConstTeeLocalJump(Operand128Idx<LocalUpdateOperand>) @target [pool128 index => *index],
-    I32AddGlobalSetConstJump(Operand128Idx<GlobalUpdateOperand>) @target [pool128 index => *index],
+    I32AddLocalSetConstJump(Operand128Idx<LocalUpdateOperand>) @value [LocalWrite(index) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(index.index() as u32))] @target [pool128 index => *index] @loop I32AddLocalSetConstLoop,
+    I32AddStackConstTeeLocalJump(Operand128Idx<LocalUpdateOperand>) @target [pool128 index => *index] @loop I32AddStackConstTeeLocalLoop,
+    I32AddGlobalSetConstJump(Operand128Idx<GlobalUpdateOperand>) @target [pool128 index => *index] @loop I32AddGlobalSetConstLoop,
     I32AddLocalSetConstJumpCmpLocal(PackedOp128<CmpOp, LocalUpdateCmpOperand>) @value [LocalWrite(packed) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(packed.index.index() as u32))] @target [pool128 packed => packed.index],
+    I32AddLocalSetConstLoop(Operand128Idx<LocalUpdateOperand>) @value [LocalWrite(index) => ValueLane::S32, LocalDestination::Third128(Operand128Idx::new(index.index() as u32))],
+    I32AddStackConstTeeLocalLoop(Operand128Idx<LocalUpdateOperand>),
+    I32AddGlobalSetConstLoop(Operand128Idx<GlobalUpdateOperand>),
+    I32LoadLocalTeeJump(PackedOp128<bool, MemoryLocalJumpOperand>) @target [pool128 packed => packed.index],
 
     // > Specialized memory instructions
     IncMemoryLocal32(MemoryLocalArg) => [->] @value [NoLocalWrites], IncMemoryLocal64(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I32StoreLocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I64StoreLocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
     V128StoreLocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
+    I32Store8LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites], I32Store16LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
+    I64Store8LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites], I64Store16LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
+    I64Store32LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I32LoadLocal(MemoryLocalArg) => [-> S32], I64LoadLocal(MemoryLocalArg) => [-> S64],
+    I32LoadLocalAdd(MemoryLocalArg) => [-> S32], I64LoadLocalAdd(MemoryLocalArg) => [-> S64],
+    I32Load8SLocalAdd(MemoryLocalArg) => [-> S32], I32Load8ULocalAdd(MemoryLocalArg) => [-> S32],
+    I32Load16SLocalAdd(MemoryLocalArg) => [-> S32], I32Load16ULocalAdd(MemoryLocalArg) => [-> S32],
+    I32LoadLocalCompact(MemoryLocalCompactArg) => [-> S32],
     I32Load8SLocal(MemoryLocalArg) => [-> S32], I32Load8ULocal(MemoryLocalArg) => [-> S32],
     I32Load16SLocal(MemoryLocalArg) => [-> S32], I32Load16ULocal(MemoryLocalArg) => [-> S32],
     I32LoadLocalTee(MemoryLocalArg) => [-> S32] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard I32LoadLocalSet,
@@ -646,14 +716,29 @@ define_instructions! {
     I32Load16ULocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Inline(arg.local2 as u16)],
     V128LoadLocalTee(MemoryLocalArg) => [-> S128] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard V128LoadLocalSet,
     V128LoadLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S128, LocalDestination::Inline(arg.local2 as u16)],
+    LoadLocalBinOp32(PackedOp64<(LoadKind32, BinOp), (u8, u16, u32)>) => [-> S32],
+    BinOpLoadLocalRhs32(PackedOp64<(LoadKind32, BinOp), (u8, u16, u32)>) => [S32 -> S32],
+    F64AddLoadLocal(MemoryLocalArg) => [stack S64 -> S64] @value [NoLocalWrites],
+    F64SubLoadLocal(MemoryLocalArg) => [stack S64 -> S64] @value [NoLocalWrites],
+    UpdateMemoryLocal32(PackedOp128<MemoryUpdateOp, MemoryUpdateOperand>) => [->],
     SelectStore32(MemoryArg) => [store S32], SelectStore64(Operand128Idx<MemoryOperand>) => [S32, S64 ->],
     F32MulAddStore(MemoryArg) => [store S32], F64MulAddStore(MemoryArg) => [store S64],
     MemoryFillConst(Operand128Idx<MemoryFillOperand>),
+
+    // > Specialized SIMD instructions
+    // Rotates each i64 lane of the vector stack top, the count is masked to 63.
+    I64x2RotlConst(u8) => [S128 -> S128],
 
     // > Lowering-only instructions
     Checkpoint,
     Spill32 => [S32 ->], Spill64 => [S64 ->], Spill128 => [S128 ->],
     Reload32 => [-> S32], Reload64 => [-> S64], Reload128 => [-> S128],
+    I32Load8ULocalAddCompact(u16, u8, u8) => [-> S32],
+    CopyByteLocalAdd(u8, u8, u8) => [->] @value [NoLocalWrites],
+    I32StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
+    I64StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
+    I64LoadLocalTee(MemoryLocalArg) => [-> S64] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard I64LoadLocalSet,
+    I64LoadLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Inline(arg.local2 as u16)],
 }
 
 const _: () = assert!(core::mem::size_of::<Instruction>() == 8);

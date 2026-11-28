@@ -13,8 +13,8 @@ use core::arch::wasm64 as wasm;
 /// A 128-bit SIMD value
 pub struct Value128(pub(crate) [u8; 16]);
 
-/// Vector representation used by tail dispatch.
-#[cfg(tw_tail_calls)]
+/// Vector representation used by tail dispatch and x86 intrinsics.
+#[cfg(any(tw_tail_calls, tw_simd_backend = "x86"))]
 pub(crate) type NativeVector = core::cfg_select! {
     tw_simd_backend = "x86" => core::arch::x86_64::__m128i,
     all(target_arch = "aarch64", target_feature = "neon") => core::arch::aarch64::uint8x16_t,
@@ -35,7 +35,7 @@ impl From<i128> for Value128 {
     }
 }
 
-#[cfg(tw_tail_calls)]
+#[cfg(any(tw_tail_calls, tw_simd_backend = "x86"))]
 impl Value128 {
     /// Converts raw vector bits to the target's dispatch representation.
     #[inline(always)]

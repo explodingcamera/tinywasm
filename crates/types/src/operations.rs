@@ -36,6 +36,19 @@ impl CmpOp {
     }
 }
 
+/// A floating-point comparison, with unordered behavior matching WebAssembly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+pub enum FloatCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -168,4 +181,27 @@ impl AtomicArg {
             _ => unreachable!("invalid atomic operation"),
         }
     }
+}
+
+/// Scalar load and extension used by a generic 32-bit memory/arithmetic fusion.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+pub enum LoadKind32 {
+    U32,
+    I8,
+    U8,
+    I16,
+    U16,
+}
+
+/// Operation applied to a word loaded from a local-addressed memory location.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+pub enum MemoryUpdateOp {
+    /// Saves the old word in a local and replaces it from another local.
+    Replace,
+    /// Combines the old word with a local operand and stores the result.
+    BinOp(BinOp),
 }

@@ -144,6 +144,7 @@ impl FunctionDataBuilder {
             LocalDestination::Second64(index) => self.operand64(index).b(),
             LocalDestination::Second128(index) => self.operand128(index).b(),
             LocalDestination::Third128(index) => self.operand128(index).c(),
+            LocalDestination::Third128Wide(index) => self.operand128(index).c(),
         }
     }
 
@@ -677,28 +678,28 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_i64_atomic_rmw16_cmpxchg_u => 2, visit_i64_atomic_rmw32_cmpxchg_u => 4,
         }
         memory [Addr] => [S32] {
-            visit_i32_load => I32Load [load(Instruction::I32LoadLocal)],
-            visit_f32_load => F32Load [load(Instruction::I32LoadLocal)],
-            visit_i32_load8_s => I32Load8S [load(Instruction::I32Load8SLocal)],
-            visit_i32_load8_u => I32Load8U [load(Instruction::I32Load8ULocal)],
-            visit_i32_load16_s => I32Load16S [load(Instruction::I32Load16SLocal)],
-            visit_i32_load16_u => I32Load16U [load(Instruction::I32Load16ULocal)],
+            visit_i32_load => I32Load [load(Instruction::I32LoadLocal, Instruction::I32LoadLocalAdd)],
+            visit_f32_load => F32Load [load(Instruction::I32LoadLocal, Instruction::I32LoadLocalAdd)],
+            visit_i32_load8_s => I32Load8S [load(Instruction::I32Load8SLocal, Instruction::I32Load8SLocalAdd)],
+            visit_i32_load8_u => I32Load8U [load(Instruction::I32Load8ULocal, Instruction::I32Load8ULocalAdd)],
+            visit_i32_load16_s => I32Load16S [load(Instruction::I32Load16SLocal, Instruction::I32Load16SLocalAdd)],
+            visit_i32_load16_u => I32Load16U [load(Instruction::I32Load16ULocal, Instruction::I32Load16ULocalAdd)],
         }
         memory [Addr] => [S64] {
-            visit_i64_load => I64Load [load(Instruction::I64LoadLocal)],
-            visit_f64_load => F64Load [load(Instruction::I64LoadLocal)], visit_i64_load8_s => I64Load8S,
+            visit_i64_load => I64Load [load(Instruction::I64LoadLocal, Instruction::I64LoadLocalAdd)],
+            visit_f64_load => F64Load [load(Instruction::I64LoadLocal, Instruction::I64LoadLocalAdd)], visit_i64_load8_s => I64Load8S,
             visit_i64_load8_u => I64Load8U, visit_i64_load16_s => I64Load16S,
             visit_i64_load16_u => I64Load16U, visit_i64_load32_s => I64Load32S,
             visit_i64_load32_u => I64Load32U,
         }
         memory [Addr, S32] => [] {
-            visit_f32_store => F32Store [store32()], visit_i32_store8 => I32Store8,
-            visit_i32_store16 => I32Store16, visit_i32_store => I32Store [store32()],
+            visit_f32_store => F32Store [store32()], visit_i32_store8 => I32Store8 [store_local(Instruction::I32Store8LocalLocal, false)],
+            visit_i32_store16 => I32Store16 [store_local(Instruction::I32Store16LocalLocal, false)], visit_i32_store => I32Store [store32()],
         }
         memory [Addr, S64] => [] {
-            visit_f64_store => F64Store [store64()], visit_i64_store8 => I64Store8,
-            visit_i64_store16 => I64Store16,
-            visit_i64_store32 => I64Store32, visit_i64_store => I64Store [store64()],
+            visit_f64_store => F64Store [store64()], visit_i64_store8 => I64Store8 [store_local(Instruction::I64Store8LocalLocal, true)],
+            visit_i64_store16 => I64Store16 [store_local(Instruction::I64Store16LocalLocal, true)],
+            visit_i64_store32 => I64Store32 [store_local(Instruction::I64Store32LocalLocal, true)], visit_i64_store => I64Store [store64()],
         }
         fixed [] => [] { visit_data_drop(segment: u32) => DataDrop, visit_elem_drop(segment: u32) => ElemDrop }
         fixed [] => [S32] { visit_i32_const(value: i32) => Const32, visit_ref_func(function: u32) => RefFunc }
@@ -712,7 +713,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
         fixed [S32] => [S32] {
             visit_ref_is_null => RefIsNull, visit_ref_as_non_null => RefAsNonNull, visit_ref_i31 => RefI31,
             visit_i31_get_s => I31GetS, visit_i31_get_u => I31GetU,
-            visit_i32_eqz => I32Eqz, visit_i32_clz => I32Clz,
+            visit_i32_eqz => I32Eqz [eqz32()], visit_i32_clz => I32Clz,
             visit_i32_ctz => I32Ctz, visit_i32_popcnt => I32Popcnt, visit_i32_extend8_s => I32Extend8S,
             visit_i32_extend16_s => I32Extend16S, visit_i32_trunc_f32_s => I32TruncF32S,
             visit_i32_trunc_f32_u => I32TruncF32U, visit_f32_convert_i32_s => F32ConvertI32S,
@@ -733,7 +734,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_f64_nearest => F64Nearest, visit_f64_sqrt => F64Sqrt,
         }
         fixed [S64] => [S32] {
-            visit_i64_eqz => I64Eqz, visit_i32_wrap_i64 => I32WrapI64, visit_i32_trunc_f64_s => I32TruncF64S,
+            visit_i64_eqz => I64Eqz [eqz64()], visit_i32_wrap_i64 => I32WrapI64, visit_i32_trunc_f64_s => I32TruncF64S,
             visit_i32_trunc_f64_u => I32TruncF64U, visit_f32_convert_i64_s => F32ConvertI64S,
             visit_f32_convert_i64_u => F32ConvertI64U, visit_f32_demote_f64 => F32DemoteF64,
             visit_i32_trunc_sat_f64_s => I32TruncSatF64S, visit_i32_trunc_sat_f64_u => I32TruncSatF64U,
@@ -1423,7 +1424,7 @@ impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
         fixed [S128, S128] => [S128] {
             visit_v128_and => V128And,
             visit_v128_andnot => V128AndNot,
-            visit_v128_or => V128Or,
+            visit_v128_or => V128Or [vector_or()],
             visit_v128_xor => V128Xor,
             visit_i8x16_swizzle => I8x16Swizzle, visit_i8x16_eq => I8x16Eq,
             visit_i8x16_ne => I8x16Ne, visit_i8x16_lt_s => I8x16LtS, visit_i8x16_lt_u => I8x16LtU,

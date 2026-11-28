@@ -2,7 +2,7 @@ use super::num;
 use super::stack::{CallFrame, ValueStack};
 use crate::store::Globals;
 use crate::{Error, Result, Store, WasmValue, interpreter::simd::Value128};
-use tinywasm_types::{BinOp, CmpOp, GlobalAddr, LocalAddr, WasmType};
+use tinywasm_types::{BinOp, CmpOp, FloatCmpOp, GlobalAddr, LocalAddr, WasmType};
 
 pub(crate) type Value32 = u32;
 pub(crate) type Value64 = u64;
@@ -150,7 +150,7 @@ macro_rules! impl_internalvalue {
                 #[inline(always)]
                 fn local_get(stack: &ValueStack, frame: &CallFrame, index: LocalAddr) -> Self {
                     let $from_stack_v =
-                        *stack.$stack.get(frame.locals_base.$stack_base as usize + index as usize);
+                        *stack.$stack.get_local(frame.locals_base.$stack_base as usize + index as usize);
                     $from_stack
                 }
 
@@ -158,14 +158,15 @@ macro_rules! impl_internalvalue {
                 fn local_set(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr, value: Self) {
                     let $to_stack_v = value;
                     let abs_index = frame.locals_base.$stack_base as usize + index as usize;
-                    stack.$stack.set(abs_index, $to_stack);
+                    stack.$stack.set_local(abs_index, $to_stack);
                 }
 
                 #[inline(always)]
                 fn local_copy(stack: &mut ValueStack, frame: &CallFrame, from: LocalAddr, to: LocalAddr) {
                     let from = frame.locals_base.$stack_base as usize + from as usize;
                     let to = frame.locals_base.$stack_base as usize + to as usize;
-                    stack.$stack.copy(from, to);
+                    let value = *stack.$stack.get_local(from);
+                    stack.$stack.set_local(to, value);
                 }
 
                 #[inline(always)]
@@ -274,6 +275,20 @@ macro_rules! impl_value_ops {
                     CmpOp::LeU => (lhs as $unsigned) <= (rhs as $unsigned),
                     CmpOp::GeS => lhs >= rhs,
                     CmpOp::GeU => (lhs as $unsigned) >= (rhs as $unsigned),
+                }
+            }
+        }
+
+        impl CmpOpExt<$float> for FloatCmpOp {
+            #[inline(always)]
+            fn cmp(self, lhs: $float, rhs: $float) -> bool {
+                match self {
+                    Self::Eq => lhs == rhs,
+                    Self::Ne => lhs != rhs,
+                    Self::Lt => lhs < rhs,
+                    Self::Gt => lhs > rhs,
+                    Self::Le => lhs <= rhs,
+                    Self::Ge => lhs >= rhs,
                 }
             }
         }

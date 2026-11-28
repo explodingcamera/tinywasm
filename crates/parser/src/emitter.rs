@@ -10,7 +10,8 @@ use tinywasm_types::{
     Operand128, ValueCounts, ValueLane, ValueLanes, ValueSource,
 };
 
-const LOOKBEHIND: usize = 3;
+// The longest rule recognizes the seven-instruction SIMD rotate idiom.
+const LOOKBEHIND: usize = 6;
 
 /// Bounded selection buffer, separate from the committed instruction prefix.
 pub(crate) struct PendingTail {
@@ -23,7 +24,7 @@ impl PendingTail {
         Self { instructions: [Instruction::Unreachable; LOOKBEHIND + 1], len: 0 }
     }
 
-    /// Copies at most four pending instructions, including the incoming instruction.
+    /// Copies at most seven pending instructions, including the incoming instruction.
     pub(crate) fn suffix<const N: usize>(&self) -> Option<[Instruction; N]> {
         const { assert!(N > 0 && N <= LOOKBEHIND + 1) };
         let pending = &self.instructions[..self.len];
@@ -41,6 +42,44 @@ impl PendingTail {
         let start = pending.len().checked_sub(N).expect("replacement exceeds pending tail");
         pending[start..start + M].copy_from_slice(&replacements);
         self.len = start + M;
+    }
+
+    /// Moves an unchanged local or constant read after the right-hand expression.
+    pub(crate) fn move_read_to_rhs(&mut self, lane: ValueLane, data: &FunctionDataBuilder) -> bool {
+        let mut needed = [0u16; 3];
+        needed[lane as usize] = 1;
+        let end = self.len - 1;
+        for start in (0..end).rev() {
+            let instruction = self.instructions[start];
+            let Some(inputs) = instruction.input_counts() else { return false };
+            let InstructionEffects::Operands { output, .. } = instruction.effects() else { return false };
+            if needed == [0; 3] {
+                if inputs.is_empty()
+                    && output == Some(lane)
+                    && let InstructionValueEffect::Read(source) = instruction.value_effect()
+                {
+                    if let ValueSource::Local(local) = source
+                        && self.instructions[start + 1..end].iter().any(|&next| data.may_write_local(next, lane, local))
+                    {
+                        return false;
+                    }
+                    self.instructions[start..end].rotate_left(1);
+                    return true;
+                }
+                if output.is_some() || !inputs.is_empty() {
+                    return false;
+                }
+            } else {
+                if let Some(output) = output {
+                    let Some(count) = needed[output as usize].checked_sub(1) else { return false };
+                    needed[output as usize] = count;
+                }
+                for (count, inputs) in needed.iter_mut().zip([inputs.c32, inputs.c64, inputs.c128]) {
+                    *count += inputs;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -224,9 +263,18 @@ impl Emitter {
 
     /// Selects a conditional branch before sealing and recording its final patch site.
     pub(crate) fn branch_if(&mut self, on_zero: bool, label: LabelId) -> Result<()> {
+        if self.select
+            && let Some(&Instruction::Const32(value)) = self.pending.instructions[..self.pending.len].last()
+        {
+            self.pending.len -= 1;
+            if (value == 0) == on_zero {
+                self.branch(Instruction::Jump(0), label)?;
+            }
+            return Ok(());
+        }
         let instruction = if on_zero { Instruction::JumpIfZero32(0) } else { Instruction::JumpIfNonZero32(0) };
         self.emit_with(instruction, |tail, data| selection::conditional(tail, data, on_zero, 0))?;
-        // Conditional rules retain a final target-bearing instruction.
+        // Nonconstant conditional rules retain a final target-bearing instruction.
         assert!(self.pending.len > 0, "conditional rule removed its branch");
         self.commit_branch(label)
     }
@@ -372,6 +420,12 @@ impl Emitter {
                             .branch_table_targets
                             .get(operand.start() as usize..end as usize)
                             .ok_or_else(invalid_site)?;
+                    }
+                    if self.select
+                        && target as usize == index
+                        && let Some(looping) = instruction.self_loop_form()
+                    {
+                        *instruction = looping;
                     }
                 }
                 PatchSite::TableEntry(index) => {

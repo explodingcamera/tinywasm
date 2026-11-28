@@ -201,3 +201,37 @@
     local.get $result)
 )
 (assert_return (invoke "branch-drops-retained") (i32.const 7))
+
+;; A load used as a branch condition still writes the local and preserves
+;; values that were live before the block.
+(module
+  (memory 1)
+  (data (i32.const 4) "\07")
+  (func (export "load-condition") (param i32 i64) (result i64 i32) (local i32)
+    local.get 1
+    (block $done
+      (br_if $done (local.tee 2 (i32.load (local.get 0))))
+      (local.set 2 (i32.const 9)))
+    local.get 2))
+(assert_return (invoke "load-condition" (i32.const 4) (i64.const 23)) (i64.const 23) (i32.const 7))
+(assert_return (invoke "load-condition" (i32.const 0) (i64.const 23)) (i64.const 23) (i32.const 9))
+
+;; A branch on a false comparison also takes the else arm for NaN.
+(module
+  (func (export "float-condition") (param f64) (result i32)
+    (if (result i32) (f64.lt (local.get 0) (f64.const 1))
+      (then (i32.const 5)) (else (i32.const 6))))
+  (func (export "countdown") (param i32) (result i32)
+    (loop $again
+      (br_if $again (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+    (local.get 0)))
+(assert_return (invoke "float-condition" (f64.const 0)) (i32.const 5))
+(assert_return (invoke "float-condition" (f64.const nan)) (i32.const 6))
+;; More iterations than one default WAST fuel slice.
+(assert_return (invoke "countdown" (i32.const 70000)) (i32.const 0))
+
+;; The left operand is read before the right operand overwrites its local.
+(module
+  (func (export "add-before-local-write") (param i32) (result i32)
+    (i32.add (local.get 0) (i32.clz (local.tee 0 (i32.const 16))))))
+(assert_return (invoke "add-before-local-write" (i32.const 3)) (i32.const 30))

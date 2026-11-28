@@ -121,11 +121,18 @@ impl<T: Copy + Default> StackLane<T> {
         *live.get_mut(index).unwrap_invariant() = value;
     }
 
-    /// Copies a value between live slots.
+    /// Reads an initialized local in a validated, entered frame.
     #[inline(always)]
-    pub(crate) fn copy(&mut self, from: usize, to: usize) {
-        let value = *self.get(from);
-        self.set(to, value);
+    pub(crate) fn get_local(&self, index: usize) -> &T {
+        debug_assert!(index < self.top);
+        self.slots.get(index).unwrap_invariant()
+    }
+
+    /// Writes an initialized local in a validated, entered frame.
+    #[inline(always)]
+    pub(crate) fn set_local(&mut self, index: usize, value: T) {
+        debug_assert!(index < self.top);
+        *self.slots.get_mut(index).unwrap_invariant() = value;
     }
 
     /// Truncates to `n`, preserving up to `end_keep` values from the old tail.

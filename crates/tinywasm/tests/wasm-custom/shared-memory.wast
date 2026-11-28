@@ -54,3 +54,20 @@
 )
 (assert_return (invoke "copy"))
 (assert_return (invoke $backing "read") (i32.const 0x63626161))
+
+;; A load can overwrite the local used by the following store as its
+;; address or its value. Each store must read the updated local.
+(module
+  (memory 1 1 shared)
+  (data (i32.const 0) "\08\00\00\00\2a\00\00\00\07\00\00\00")
+  (func (export "replace-address") (param i32) (result i32 i32)
+    (local.set 0 (i32.load (local.get 0)))
+    (i32.store (local.get 0) (local.get 0))
+    (i32.load (i32.const 0))
+    (i32.load (i32.const 8)))
+  (func (export "replace-value") (param i32 i32) (result i32)
+    (local.set 1 (i32.load (local.get 0)))
+    (i32.store (local.get 0) (local.get 1))
+    (i32.load (local.get 0))))
+(assert_return (invoke "replace-address" (i32.const 0)) (i32.const 8) (i32.const 8))
+(assert_return (invoke "replace-value" (i32.const 4) (i32.const 77)) (i32.const 42))
