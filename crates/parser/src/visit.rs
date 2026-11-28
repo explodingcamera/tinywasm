@@ -226,12 +226,17 @@ impl<'a> FunctionBuilder<'a> {
         self.uses_local_memory |= memory >= self.metadata.imported_memories;
     }
 
+    fn memory_address_lane(&mut self, memory: u32) -> Result<ValueLane> {
+        let lane = self.metadata.memory_address_lane(memory)?;
+        self.mark_memory(memory);
+        Ok(lane)
+    }
+
     fn memory_operand(&mut self, memarg: wasmparser::MemArg) -> Result<(ValueLane, Operand128Idx<MemoryOperand>)> {
         let wasmparser::MemArgTarget::Memory(memory) = memarg.target else {
             return Err(crate::ParseError::UnsupportedOperator("multibyte array access"));
         };
-        let address = self.metadata.memory_size(memory)?;
-        self.mark_memory(memory);
+        let address = self.memory_address_lane(memory)?;
         let operand = self.push128(Operand128::<MemoryOperand>::new(memarg.offset, memory))?;
         Ok((address, operand))
     }
@@ -375,20 +380,20 @@ impl ModuleMetadata {
         self.signature(ty)
     }
 
-    fn global_size(&self, idx: u32) -> Result<ValueLane> {
-        Self::indexed_size(&self.globals, IndexKind::Global, idx)
+    fn global_value_lane(&self, idx: u32) -> Result<ValueLane> {
+        Self::indexed_lane(&self.globals, IndexKind::Global, idx)
     }
 
-    fn memory_size(&self, idx: u32) -> Result<ValueLane> {
-        Self::indexed_size(&self.memories, IndexKind::Memory, idx)
+    fn memory_address_lane(&self, idx: u32) -> Result<ValueLane> {
+        Self::indexed_lane(&self.memories, IndexKind::Memory, idx)
     }
 
-    fn table_size(&self, idx: u32) -> Result<ValueLane> {
-        Self::indexed_size(&self.tables, IndexKind::Table, idx)
+    fn table_index_lane(&self, idx: u32) -> Result<ValueLane> {
+        Self::indexed_lane(&self.tables, IndexKind::Table, idx)
     }
 
-    fn indexed_size(sizes: &[ValueLane], entity: IndexKind, idx: u32) -> Result<ValueLane> {
-        sizes.get(idx as usize).copied().ok_or(crate::ParseError::IndexOutOfBounds { kind: entity, index: idx })
+    fn indexed_lane(lanes: &[ValueLane], entity: IndexKind, idx: u32) -> Result<ValueLane> {
+        lanes.get(idx as usize).copied().ok_or(crate::ParseError::IndexOutOfBounds { kind: entity, index: idx })
     }
 
     fn storage_size(storage: StorageType) -> ValueLane {
@@ -415,7 +420,7 @@ impl ModuleMetadata {
             .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::StructField, index: field_index })
     }
 
-    fn array_field(&self, idx: u32) -> Result<ValueLane> {
+    fn array_element_lane(&self, idx: u32) -> Result<ValueLane> {
         self.aggregate_fields
             .get(idx as usize)
             .and_then(|fields| match fields {
@@ -646,7 +651,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_i64_atomic_rmw_cmpxchg => 8, visit_i64_atomic_rmw8_cmpxchg_u => 1,
             visit_i64_atomic_rmw16_cmpxchg_u => 2, visit_i64_atomic_rmw32_cmpxchg_u => 4,
         }
-        scalar_memory [Addr] => [S32] {
+        memory [Addr] => [S32] {
             visit_i32_load => I32Load [load(Instruction::LoadLocal32)],
             visit_f32_load => F32Load [load(Instruction::LoadLocal32)],
             visit_i32_load8_s => I32Load8S [load(Instruction::LoadLocal8S32)],
@@ -654,18 +659,18 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_i32_load16_s => I32Load16S [load(Instruction::LoadLocal16S32)],
             visit_i32_load16_u => I32Load16U [load(Instruction::LoadLocal16U32)],
         }
-        scalar_memory [Addr] => [S64] {
+        memory [Addr] => [S64] {
             visit_i64_load => I64Load [load(Instruction::LoadLocal64)],
             visit_f64_load => F64Load [load(Instruction::LoadLocal64)], visit_i64_load8_s => I64Load8S,
             visit_i64_load8_u => I64Load8U, visit_i64_load16_s => I64Load16S,
             visit_i64_load16_u => I64Load16U, visit_i64_load32_s => I64Load32S,
             visit_i64_load32_u => I64Load32U,
         }
-        scalar_memory [Addr, S32] => [] {
+        memory [Addr, S32] => [] {
             visit_f32_store => F32Store [store32()], visit_i32_store8 => I32Store8,
             visit_i32_store16 => I32Store16, visit_i32_store => I32Store [store32()],
         }
-        scalar_memory [Addr, S64] => [] {
+        memory [Addr, S64] => [] {
             visit_f64_store => F64Store [store64()], visit_i64_store8 => I64Store8,
             visit_i64_store16 => I64Store16, visit_i64_store32 => I64Store32, visit_i64_store => I64Store [store64()],
         }
@@ -792,25 +797,25 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
         effect [S32] => [S32] { visit_f32_reinterpret_i32, visit_i32_reinterpret_f32 }
         effect [S64] => [S64] { visit_f64_reinterpret_i64, visit_i64_reinterpret_f64 }
         terminating [] => [] { visit_unreachable => Unreachable, visit_return => Return }
-        memory_index [] => [Addr] { visit_memory_size(memory: u32) => MemorySize }
-        memory_index [Addr] => [Addr] { visit_memory_grow(memory: u32) => MemoryGrow }
-        memory_index [Addr, S32, Addr] => [] { visit_memory_fill(memory: u32) => MemoryFill [memory_fill()] }
-        table [Addr] => [S32] { visit_table_get(table: u32) => TableGet }
-        table [Addr, S32] => [] { visit_table_set(table: u32) => TableSet }
-        table [] => [Addr] { visit_table_size(table: u32) => TableSize }
-        table [S32, Addr] => [Addr] { visit_table_grow(table: u32) => TableGrow }
-        table [Addr, S32, Addr] => [] { visit_table_fill(table: u32) => TableFill }
+        indexed (memory_address_lane) [] => [Addr] { visit_memory_size(memory: u32) => MemorySize }
+        indexed (memory_address_lane) [Addr] => [Addr] { visit_memory_grow(memory: u32) => MemoryGrow }
+        indexed (memory_address_lane) [Addr, S32, Addr] => [] { visit_memory_fill(memory: u32) => MemoryFill [memory_fill()] }
+        indexed (metadata.table_index_lane) [Addr] => [S32] { visit_table_get(table: u32) => TableGet }
+        indexed (metadata.table_index_lane) [Addr, S32] => [] { visit_table_set(table: u32) => TableSet }
+        indexed (metadata.table_index_lane) [] => [Addr] { visit_table_size(table: u32) => TableSize }
+        indexed (metadata.table_index_lane) [S32, Addr] => [Addr] { visit_table_grow(table: u32) => TableGrow }
+        indexed (metadata.table_index_lane) [Addr, S32, Addr] => [] { visit_table_fill(table: u32) => TableFill }
         fixed [] => [S32] { visit_struct_new_default(type_index: u32) => StructNewDefault }
         fixed [S32] => [S32] {
             visit_array_new_default(type_index: u32) => ArrayNewDefault, visit_array_len => ArrayLen,
         }
-        array_field [Field, S32] => [S32] { visit_array_new(type_index: u32) => ArrayNew }
-        array_field [S32, S32] => [Field] {
+        indexed (metadata.array_element_lane) [Field, S32] => [S32] { visit_array_new(type_index: u32) => ArrayNew }
+        indexed (metadata.array_element_lane) [S32, S32] => [Field] {
             visit_array_get(type_index: u32) => ArrayGet, visit_array_get_s(type_index: u32) => ArrayGetS,
             visit_array_get_u(type_index: u32) => ArrayGetU,
         }
-        array_field [S32, S32, Field] => [] { visit_array_set(type_index: u32) => ArraySet }
-        array_field [S32, S32, Field, S32] => [] { visit_array_fill(type_index: u32) => ArrayFill }
+        indexed (metadata.array_element_lane) [S32, S32, Field] => [] { visit_array_set(type_index: u32) => ArraySet }
+        indexed (metadata.array_element_lane) [S32, S32, Field, S32] => [] { visit_array_fill(type_index: u32) => ArrayFill }
     }
 
     fn visit_struct_new(&mut self, type_index: u32) -> Result<()> {
@@ -843,7 +848,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_array_new_fixed(&mut self, type_index: u32, array_size: u32) -> Result<()> {
-        let size = self.metadata.array_field(type_index)?;
+        let size = self.metadata.array_element_lane(type_index)?;
         for _ in 0..array_size {
             self.pop_expect(size)?;
         }
@@ -859,7 +864,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<()> {
-        let table_size = self.metadata.table_size(table_index)?;
+        let table_size = self.metadata.table_index_lane(table_index)?;
         let operand = self.push64(Operand64::<(u32, u32)>::new(type_index, table_index))?;
         let signature = self.metadata.signature(type_index)?;
         self.pop_expect(table_size)?;
@@ -881,7 +886,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<()> {
-        let table_size = self.metadata.table_size(table_index)?;
+        let table_size = self.metadata.table_index_lane(table_index)?;
         let signature = self.metadata.signature(type_index)?;
         self.pop_expect(table_size)?;
         self.apply_effect(&signature.params, &[])?;
@@ -901,7 +906,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_global_set(&mut self, global_index: u32) -> Result<()> {
-        let size = self.metadata.global_size(global_index)?;
+        let size = self.metadata.global_value_lane(global_index)?;
         let instruction = size.select(
             Instruction::GlobalSet32(global_index),
             Instruction::GlobalSet64(global_index),
@@ -911,7 +916,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_global_get(&mut self, global_index: u32) -> Result<()> {
-        let size = self.metadata.global_size(global_index)?;
+        let size = self.metadata.global_value_lane(global_index)?;
         match size {
             ValueLane::S32 => emit_selected!(self, &[], &[size], GlobalGet32(global_index)[global_get32()]),
             ValueLane::S64 => emit_selected!(self, &[], &[size], GlobalGet64(global_index)[global_get64()]),
@@ -1194,16 +1199,16 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_table_copy(&mut self, dst_table: u32, src_table: u32) -> Result<()> {
-        let dst = self.metadata.table_size(dst_table)?;
-        let src = self.metadata.table_size(src_table)?;
+        let dst = self.metadata.table_index_lane(dst_table)?;
+        let src = self.metadata.table_index_lane(src_table)?;
         let len = if dst == ValueLane::S32 || src == ValueLane::S32 { ValueLane::S32 } else { ValueLane::S64 };
         let operand = self.push64(Operand64::<(u32, u32)>::new(dst_table, src_table))?;
         self.emit(&[dst, src, len], &[], Instruction::TableCopy(operand))
     }
 
     fn visit_memory_copy(&mut self, dst_mem: u32, src_mem: u32) -> Result<()> {
-        let dst = self.metadata.memory_size(dst_mem)?;
-        let src = self.metadata.memory_size(src_mem)?;
+        let dst = self.metadata.memory_address_lane(dst_mem)?;
+        let src = self.metadata.memory_address_lane(src_mem)?;
         self.mark_memory(dst_mem);
         self.mark_memory(src_mem);
         let len = if dst == ValueLane::S32 || src == ValueLane::S32 { ValueLane::S32 } else { ValueLane::S64 };
@@ -1212,14 +1217,13 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_memory_init(&mut self, data_index: u32, memory: u32) -> Result<()> {
-        let dst = self.metadata.memory_size(memory)?;
-        self.mark_memory(memory);
+        let dst = self.memory_address_lane(memory)?;
         let operand = self.push64(Operand64::<(u32, u32)>::new(data_index, memory))?;
         self.emit(&[dst, ValueLane::S32, ValueLane::S32], &[], Instruction::MemoryInit(operand))
     }
 
     fn visit_table_init(&mut self, elem_index: u32, table: u32) -> Result<()> {
-        let address = self.metadata.table_size(table)?;
+        let address = self.metadata.table_index_lane(table)?;
         let operand = self.push64(Operand64::<(u32, u32)>::new(elem_index, table))?;
         self.emit(&[address, ValueLane::S32, ValueLane::S32], &[], Instruction::TableInit(operand))
     }
@@ -1324,7 +1328,7 @@ impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
     wasmparser::for_each_visit_simd_operator!(impl_visit_simd_operator);
 
     lowering_ops! {
-        scalar_memory [Addr] => [S128] {
+        memory [Addr] => [S128] {
             visit_v128_load => V128Load, visit_v128_load8x8_s => V128Load8x8S,
             visit_v128_load8x8_u => V128Load8x8U, visit_v128_load16x4_s => V128Load16x4S,
             visit_v128_load16x4_u => V128Load16x4U, visit_v128_load32x2_s => V128Load32x2S,
@@ -1333,7 +1337,7 @@ impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
             visit_v128_load64_splat => V128Load64Splat, visit_v128_load32_zero => V128Load32Zero,
             visit_v128_load64_zero => V128Load64Zero,
         }
-        scalar_memory [Addr, S128] => [] { visit_v128_store => V128Store [store128()] }
+        memory [Addr, S128] => [] { visit_v128_store => V128Store [store128()] }
         memory [Addr, S128] => [S128] {
             visit_v128_load8_lane(lane: u8) => V128Load8Lane,
             visit_v128_load16_lane(lane: u8) => V128Load16Lane,

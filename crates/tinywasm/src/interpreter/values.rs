@@ -257,65 +257,55 @@ pub(crate) trait CmpOpExt<T>: Copy {
 }
 
 macro_rules! impl_value_ops {
-    ($unsigned:ty, $signed:ty, $float:ident, $binop:ident, $cmp:ident) => {
+    ($unsigned:ty, $signed:ty, $float:ident) => {
         impl BinOpExt<$unsigned> for BinOp {
             #[inline(always)]
             fn exec(self, lhs: $unsigned, rhs: $unsigned) -> $unsigned {
-                $binop(self, lhs, rhs)
+                match self {
+                    BinOp::IAdd => lhs.wrapping_add(rhs),
+                    BinOp::ISub => lhs.wrapping_sub(rhs),
+                    BinOp::IMul => lhs.wrapping_mul(rhs),
+                    BinOp::IAnd => lhs & rhs,
+                    BinOp::IOr => lhs | rhs,
+                    BinOp::IXor => lhs ^ rhs,
+                    BinOp::IShl => (lhs as $signed).wrapping_shl(rhs as u32) as $unsigned,
+                    BinOp::IShrS => (lhs as $signed).wrapping_shr(rhs as u32) as $unsigned,
+                    BinOp::IShrU => lhs.wrapping_shr(rhs as u32),
+                    BinOp::IRotl => (lhs as $signed).rotate_left(rhs as u32) as $unsigned,
+                    BinOp::IRotr => (lhs as $signed).rotate_right(rhs as u32) as $unsigned,
+                    BinOp::FAdd => (<$float>::from_bits(lhs) + <$float>::from_bits(rhs)).to_bits(),
+                    BinOp::FSub => (<$float>::from_bits(lhs) - <$float>::from_bits(rhs)).to_bits(),
+                    BinOp::FMul => (<$float>::from_bits(lhs) * <$float>::from_bits(rhs)).to_bits(),
+                    BinOp::FDiv => (<$float>::from_bits(lhs) / <$float>::from_bits(rhs)).to_bits(),
+                    BinOp::FMin => num::$float::minimum(<$float>::from_bits(lhs), <$float>::from_bits(rhs)).to_bits(),
+                    BinOp::FMax => num::$float::maximum(<$float>::from_bits(lhs), <$float>::from_bits(rhs)).to_bits(),
+                    BinOp::FCopysign => <$float>::from_bits(lhs).copysign(<$float>::from_bits(rhs)).to_bits(),
+                }
             }
         }
 
         impl CmpOpExt<$signed> for CmpOp {
             #[inline(always)]
             fn cmp(self, lhs: $signed, rhs: $signed) -> bool {
-                $cmp(self, lhs, rhs)
-            }
-        }
-
-        #[inline(always)]
-        fn $binop(op: BinOp, lhs: $unsigned, rhs: $unsigned) -> $unsigned {
-            match op {
-                BinOp::IAdd => lhs.wrapping_add(rhs),
-                BinOp::ISub => lhs.wrapping_sub(rhs),
-                BinOp::IMul => lhs.wrapping_mul(rhs),
-                BinOp::IAnd => lhs & rhs,
-                BinOp::IOr => lhs | rhs,
-                BinOp::IXor => lhs ^ rhs,
-                BinOp::IShl => (lhs as $signed).wrapping_shl(rhs as u32) as $unsigned,
-                BinOp::IShrS => (lhs as $signed).wrapping_shr(rhs as u32) as $unsigned,
-                BinOp::IShrU => lhs.wrapping_shr(rhs as u32),
-                BinOp::IRotl => (lhs as $signed).rotate_left(rhs as u32) as $unsigned,
-                BinOp::IRotr => (lhs as $signed).rotate_right(rhs as u32) as $unsigned,
-                BinOp::FAdd => (<$float>::from_bits(lhs) + <$float>::from_bits(rhs)).to_bits(),
-                BinOp::FSub => (<$float>::from_bits(lhs) - <$float>::from_bits(rhs)).to_bits(),
-                BinOp::FMul => (<$float>::from_bits(lhs) * <$float>::from_bits(rhs)).to_bits(),
-                BinOp::FDiv => (<$float>::from_bits(lhs) / <$float>::from_bits(rhs)).to_bits(),
-                BinOp::FMin => num::$float::minimum(<$float>::from_bits(lhs), <$float>::from_bits(rhs)).to_bits(),
-                BinOp::FMax => num::$float::maximum(<$float>::from_bits(lhs), <$float>::from_bits(rhs)).to_bits(),
-                BinOp::FCopysign => <$float>::from_bits(lhs).copysign(<$float>::from_bits(rhs)).to_bits(),
-            }
-        }
-
-        #[inline(always)]
-        fn $cmp(op: CmpOp, lhs: $signed, rhs: $signed) -> bool {
-            match op {
-                CmpOp::Eq => lhs == rhs,
-                CmpOp::Ne => lhs != rhs,
-                CmpOp::LtS => lhs < rhs,
-                CmpOp::LtU => (lhs as $unsigned) < (rhs as $unsigned),
-                CmpOp::GtS => lhs > rhs,
-                CmpOp::GtU => (lhs as $unsigned) > (rhs as $unsigned),
-                CmpOp::LeS => lhs <= rhs,
-                CmpOp::LeU => (lhs as $unsigned) <= (rhs as $unsigned),
-                CmpOp::GeS => lhs >= rhs,
-                CmpOp::GeU => (lhs as $unsigned) >= (rhs as $unsigned),
+                match self {
+                    CmpOp::Eq => lhs == rhs,
+                    CmpOp::Ne => lhs != rhs,
+                    CmpOp::LtS => lhs < rhs,
+                    CmpOp::LtU => (lhs as $unsigned) < (rhs as $unsigned),
+                    CmpOp::GtS => lhs > rhs,
+                    CmpOp::GtU => (lhs as $unsigned) > (rhs as $unsigned),
+                    CmpOp::LeS => lhs <= rhs,
+                    CmpOp::LeU => (lhs as $unsigned) <= (rhs as $unsigned),
+                    CmpOp::GeS => lhs >= rhs,
+                    CmpOp::GeU => (lhs as $unsigned) >= (rhs as $unsigned),
+                }
             }
         }
     };
 }
 
-impl_value_ops!(Value32, i32, f32, exec_binop_32, exec_cmp_32);
-impl_value_ops!(Value64, i64, f64, exec_binop_64, exec_cmp_64);
+impl_value_ops!(Value32, i32, f32);
+impl_value_ops!(Value64, i64, f64);
 
 impl BinOpExt<Value128> for BinOp128 {
     #[inline(always)]

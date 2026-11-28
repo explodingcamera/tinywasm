@@ -1,8 +1,7 @@
-#![cfg_attr(tw_simd_backend = "x86", allow(unsafe_code))]
-
-#[macro_use]
-mod macros;
 mod instructions;
+mod macros;
+
+use macros::{impl_lane_accessors, lane_read, lane_write};
 
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as wasm;

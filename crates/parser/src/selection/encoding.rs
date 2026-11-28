@@ -2,6 +2,11 @@
 use crate::{Result, visit::FunctionDataBuilder};
 use tinywasm_types::{Instruction, Instruction::*, *};
 
+/// Resolves a compact memory operand without allocating a pool entry.
+pub(super) fn compact_memory(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<Operand64<CompactMemoryOperand>> {
+    Operand64::try_from_memory(data.operand128(memory.memory_arg_idx), memory.address64)
+}
+
 /// Packs a memory operand and two local slots when they fit the compact encoding.
 pub(super) fn memory_locals(
     data: &mut FunctionDataBuilder,
@@ -10,8 +15,8 @@ pub(super) fn memory_locals(
     local2: u16,
 ) -> Result<Option<MemoryLocalArg>> {
     let (Ok(local1), Ok(local2)) = (u8::try_from(local1), u8::try_from(local2)) else { return Ok(None) };
-    let Ok(arg) = CompactMemoryArg::try_from(data.operand128(memory.memory_arg_idx)) else { return Ok(None) };
-    let memory_arg_idx = data.push64(Operand64::from(arg).with_address64(memory.address64))?;
+    let Some(arg) = compact_memory(data, memory) else { return Ok(None) };
+    let memory_arg_idx = data.push64(arg)?;
     Ok(Some(MemoryLocalArg { memory_arg_idx, local1, local2 }))
 }
 

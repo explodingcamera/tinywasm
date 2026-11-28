@@ -1,4 +1,5 @@
 use super::Value128;
+use super::macros::*;
 use crate::interpreter::num;
 use core::array;
 
@@ -140,7 +141,7 @@ impl Value128 {
                 let mask = idx.map(|j| if j < 16 { j & 0x0f } else { 0x80 });
 
                 // SAFETY: `a`, `mask`, and `out` are valid 16-byte buffers, and `_mm_loadu/_mm_storeu` support unaligned accesses.
-                #[allow(unsafe_code)]
+                #[expect(unsafe_code)]
                 let out = unsafe {
                     let a_vec = x86::_mm_loadu_si128(a.as_ptr().cast::<x86::__m128i>());
                     let mask_vec = x86::_mm_loadu_si128(mask.as_ptr().cast::<x86::__m128i>());
@@ -189,7 +190,7 @@ impl Value128 {
                 });
 
                 // SAFETY: all inputs are valid 16-byte buffers, and `_mm_loadu/_mm_storeu` support unaligned accesses.
-                #[allow(unsafe_code)]
+                #[expect(unsafe_code)]
                 let out = unsafe {
                     let a_vec = x86::_mm_loadu_si128(a.0.as_ptr().cast::<x86::__m128i>());
                     let b_vec = x86::_mm_loadu_si128(b.0.as_ptr().cast::<x86::__m128i>());

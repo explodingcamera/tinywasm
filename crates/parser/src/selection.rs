@@ -120,9 +120,8 @@ families! {
     store32(tail, data, memory: MemoryArg) {
         [Select32, _] => [SelectStore32(memory)],
         [LocalGet32(addr) | LocalGet64(addr), LoadLocal32(arg), AddConst32(1), _]
-            if (CompactMemoryArg::try_from(data.operand128(memory.memory_arg_idx)).ok()
-                .map(|arg| Operand64::from(arg).with_address64(memory.address64))
-                == Some(data.operand64(arg.memory_arg_idx)) && addr == u16::from(arg.local1)) => [IncMemoryLocal32(arg)],
+            if (compact_memory(data, memory) == Some(data.operand64(arg.memory_arg_idx))
+                && addr == u16::from(arg.local1)) => [IncMemoryLocal32(arg)],
         [F32Mul, F32Add, _] if (let Ok(arg) = CompactMemoryArg::try_from(data.operand128(memory.memory_arg_idx))) => [FMaStoreF32(arg)],
         [BinOpStackLocal32(BinOp::FMul, local), F32Add, _]
             if (let Ok(arg) = CompactMemoryArg::try_from(data.operand128(memory.memory_arg_idx))) => [LocalGet32(local), FMaStoreF32(arg)],
@@ -132,9 +131,8 @@ families! {
     store64(tail, data, memory: MemoryArg) {
         [Select64, _] => [SelectStore64(memory)],
         [LocalGet32(addr) | LocalGet64(addr), LoadLocal64(arg), AddConst64(one), _]
-            if (CompactMemoryArg::try_from(data.operand128(memory.memory_arg_idx)).ok()
-                .map(|arg| Operand64::from(arg).with_address64(memory.address64))
-                == Some(data.operand64(arg.memory_arg_idx)) && addr == u16::from(arg.local1)
+            if (compact_memory(data, memory) == Some(data.operand64(arg.memory_arg_idx))
+                && addr == u16::from(arg.local1)
                 && data.operand64(one).value() == 1) => [IncMemoryLocal64(arg)],
         [F64Mul, F64Add, _] if (let Ok(arg) = CompactMemoryArg::try_from(data.operand128(memory.memory_arg_idx))) => [FMaStoreF64(arg)],
         [LocalGet32(addr), LocalGet64(value), _]

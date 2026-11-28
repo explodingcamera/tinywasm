@@ -1,13 +1,9 @@
 use alloc::boxed::Box;
 
-use super::{FuncAddr, GlobalAddr, LocalAddr, TableAddr, TagAddr, TypeAddr, ValueCounts};
-use crate::operands::{read_field, write_field};
 use crate::{
-    DataAddr, ElemAddr, MemAddr, ModuleFuncIdx, Operand64, Operand64Idx, Operand128, Operand128Idx, OperandIdx, RefType,
+    DataAddr, ElemAddr, FuncAddr, GlobalAddr, LocalAddr, MemAddr, ModuleFuncIdx, RefType, TableAddr, TagAddr, TypeAddr,
+    ValueCounts, operands::*,
 };
-
-/// Identifies the packed full-width memory operand layout.
-pub enum MemoryOperand {}
 
 /// Operation performed by an atomic memory instruction.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,24 +102,6 @@ impl AtomicArg {
         }
     }
 }
-
-/// Identifies the packed compact memory operand layout.
-pub enum CompactMemoryOperand {}
-
-/// Identifies a packed branch-table operand.
-pub enum BranchTableOperand {}
-
-/// Identifies a packed constant memory-fill operand.
-pub enum MemoryFillOperand {}
-
-/// Identifies a packed local update and branch operand.
-pub enum LocalUpdateOperand {}
-
-/// Identifies a packed global update and branch operand.
-pub enum GlobalUpdateOperand {}
-
-/// Identifies a packed local update, comparison, and branch operand.
-pub enum LocalUpdateCmpOperand {}
 
 /// A compact memory immediate used by optimized instructions.
 ///
@@ -289,179 +267,6 @@ pub struct ExceptionHandler {
     pub end_ip: u32,
     /// Catch clauses in source order.
     pub catches: Box<[ExceptionCatch]>,
-}
-
-impl Operand128<MemoryOperand> {
-    /// Creates a full-width memory operand.
-    #[inline]
-    pub fn new(offset: u64, memory: MemAddr) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u64, 0, offset);
-        write_field!(operand, u32, 8, memory);
-        operand
-    }
-
-    /// Returns the static byte offset.
-    #[inline(always)]
-    pub fn offset(&self) -> u64 {
-        read_field!(self, u64, 0)
-    }
-
-    /// Returns the module-local memory index.
-    #[inline(always)]
-    pub fn memory(&self) -> MemAddr {
-        read_field!(self, u32, 8)
-    }
-}
-
-impl Operand64<CompactMemoryOperand> {
-    /// Creates a compact memory operand.
-    #[inline]
-    pub fn new(offset: u32, memory: u16) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, offset);
-        write_field!(operand, u16, 4, memory);
-        operand
-    }
-
-    /// Records the statically known address width without growing the compact operand.
-    #[inline]
-    pub fn with_address64(mut self, address64: bool) -> Self {
-        write_field!(self, u8, 6, u8::from(address64));
-        self
-    }
-
-    /// Whether the address comes from the 64-bit scalar lane.
-    #[inline(always)]
-    pub fn address64(&self) -> bool {
-        read_field!(self, u8, 6) != 0
-    }
-
-    /// Returns the static byte offset.
-    #[inline(always)]
-    pub fn offset(&self) -> u32 {
-        read_field!(self, u32, 0)
-    }
-
-    /// Returns the module-local memory index.
-    #[inline(always)]
-    pub fn memory(&self) -> u16 {
-        read_field!(self, u16, 4)
-    }
-}
-
-impl Operand128<BranchTableOperand> {
-    #[inline]
-    pub fn new(target: u32, start: u32, len: u32) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, target);
-        write_field!(operand, u32, 4, start);
-        write_field!(operand, u32, 8, len);
-        operand
-    }
-    #[inline(always)]
-    pub fn start(&self) -> u32 {
-        read_field!(self, u32, 4)
-    }
-    #[inline(always)]
-    pub fn size(&self) -> u32 {
-        read_field!(self, u32, 8)
-    }
-}
-
-impl Operand128<MemoryFillOperand> {
-    #[inline]
-    pub fn new(memory: MemAddr, byte: u8, value: i32) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, memory);
-        write_field!(operand, u8, 4, byte);
-        write_field!(operand, i32, 5, value);
-        operand
-    }
-    #[inline(always)]
-    pub fn memory(&self) -> MemAddr {
-        read_field!(self, u32, 0)
-    }
-    #[inline(always)]
-    pub fn byte(&self) -> u8 {
-        read_field!(self, u8, 4)
-    }
-    #[inline(always)]
-    pub fn value(&self) -> i32 {
-        read_field!(self, i32, 5)
-    }
-}
-
-impl Operand128<LocalUpdateOperand> {
-    #[inline]
-    pub fn new(target: u32, value: i32, local: LocalAddr, on_zero: bool) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, target);
-        write_field!(operand, i32, 4, value);
-        write_field!(operand, u16, 8, local);
-        write_field!(operand, u8, 10, u8::from(on_zero));
-        operand
-    }
-    #[inline(always)]
-    pub fn value(&self) -> i32 {
-        read_field!(self, i32, 4)
-    }
-    #[inline(always)]
-    pub fn local(&self) -> LocalAddr {
-        read_field!(self, u16, 8)
-    }
-    #[inline(always)]
-    pub fn on_zero(&self) -> bool {
-        read_field!(self, u8, 10) != 0
-    }
-}
-
-impl Operand128<GlobalUpdateOperand> {
-    #[inline]
-    pub fn new(target: u32, value: i32, global: GlobalAddr, on_zero: bool) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, target);
-        write_field!(operand, i32, 4, value);
-        write_field!(operand, u32, 8, global);
-        write_field!(operand, u8, 12, u8::from(on_zero));
-        operand
-    }
-    #[inline(always)]
-    pub fn value(&self) -> i32 {
-        read_field!(self, i32, 4)
-    }
-    #[inline(always)]
-    pub fn global(&self) -> GlobalAddr {
-        read_field!(self, u32, 8)
-    }
-    #[inline(always)]
-    pub fn on_zero(&self) -> bool {
-        read_field!(self, u8, 12) != 0
-    }
-}
-
-impl Operand128<LocalUpdateCmpOperand> {
-    #[inline]
-    pub fn new(target: u32, value: i32, local: LocalAddr, right: LocalAddr) -> Self {
-        let mut operand = Self::default();
-        write_field!(operand, u32, 0, target);
-        write_field!(operand, i32, 4, value);
-        write_field!(operand, u16, 8, local);
-        write_field!(operand, u16, 10, right);
-        operand
-    }
-    #[inline(always)]
-    pub fn value(&self) -> i32 {
-        read_field!(self, i32, 4)
-    }
-    #[inline(always)]
-    pub fn local(&self) -> LocalAddr {
-        read_field!(self, u16, 8)
-    }
-    #[inline(always)]
-    pub fn right(&self) -> LocalAddr {
-        read_field!(self, u16, 10)
-    }
 }
 
 impl CompactMemoryArg {
