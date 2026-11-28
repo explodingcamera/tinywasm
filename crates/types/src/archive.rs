@@ -1,5 +1,7 @@
 use core::fmt::{Display, Formatter};
 
+use alloc::boxed::Box;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::Module;
@@ -23,12 +25,19 @@ fn validate_magic(wasm: &[u8]) -> Result<usize, TwasmError> {
     Ok(TWASM_MAGIC.len())
 }
 
+/// An error reading or writing a TinyWasm archive.
 #[derive(PartialEq, Eq)]
 pub enum TwasmError {
+    /// The input does not start with a TinyWasm archive header.
     InvalidMagic,
+    /// The archive version is unsupported.
     InvalidVersion,
+    /// The archive header contains nonzero reserved bytes.
     InvalidPadding,
-    InvalidArchive(postcard::Error),
+    /// The archive payload could not be decoded.
+    InvalidArchive(Box<str>),
+    /// The module could not be serialized as an archive.
+    SerializeArchive(Box<str>),
 }
 
 impl Display for TwasmError {
@@ -38,9 +47,13 @@ impl Display for TwasmError {
             Self::InvalidVersion => write!(f, "Invalid twasm: invalid version"),
             Self::InvalidPadding => write!(f, "Invalid twasm: invalid padding"),
             #[cfg(feature = "debug")]
-            Self::InvalidArchive(e) => write!(f, "Invalid twasm: {e}"),
+            Self::InvalidArchive(error) => write!(f, "Invalid twasm: {error}"),
             #[cfg(not(feature = "debug"))]
             Self::InvalidArchive(_) => f.write_str("Invalid twasm: invalid archive"),
+            #[cfg(feature = "debug")]
+            Self::SerializeArchive(error) => write!(f, "Failed to serialize twasm: {error}"),
+            #[cfg(not(feature = "debug"))]
+            Self::SerializeArchive(_) => f.write_str("Failed to serialize twasm"),
         }
     }
 }
@@ -60,13 +73,14 @@ impl Module {
     /// Only load archives from a trusted source.
     pub fn try_from_twasm(wasm: &[u8]) -> Result<Self, TwasmError> {
         let len = validate_magic(wasm)?;
-        postcard::from_bytes(&wasm[len..]).map_err(TwasmError::InvalidArchive)
+        postcard::from_bytes(&wasm[len..])
+            .map_err(|error| TwasmError::InvalidArchive(error.to_string().into_boxed_str()))
     }
 
     /// Serializes the [`Module`] into a vector of bytes.
     pub fn serialize_twasm(&self) -> Result<Vec<u8>, TwasmError> {
-        let buf = Vec::from(TWASM_MAGIC);
-        postcard::to_extend(self, buf).map_err(TwasmError::InvalidArchive)
+        postcard::serialize_with_flavor(self, Vec::from(TWASM_MAGIC))
+            .map_err(|error| TwasmError::SerializeArchive(error.to_string().into_boxed_str()))
     }
 }
 
