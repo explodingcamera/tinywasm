@@ -182,6 +182,8 @@ macro_rules! instruction_handlers {
             SelectMulti(counts) => executor.value_stack.select_multi(*counts),
             Call(v) => dispatch_flow!(executor.exec_call_direct(*v, instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
             CallLocal(v) => dispatch_flow!(executor.exec_call_local::<false>(*v, instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
+            CallLocalWithLocal32(local, ordinal) => dispatch_flow!(executor.exec_call_with_local32::<false>(*local, *ordinal, instr_ptr + 1)?),
+            CallSelfWithLocal32(local) => dispatch_flow!(executor.exec_call_with_local32::<true>(*local, 0, instr_ptr + 1)?),
             CallSelf => dispatch_flow!({ executor.exec_call_self(instr_ptr + 1, ScalarValues { acc32: *acc32, acc64: *acc64 })?; ExecFlow::Jump(0) }),
             CallIndirect(arg) => {
                 let indices = executor.operand64(arg.indices);
@@ -192,6 +194,7 @@ macro_rules! instruction_handlers {
             ReturnCall(v) => dispatch_flow!(executor.exec_return_call_direct(*v, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
             ReturnCallLocal(v) => dispatch_flow!(executor.exec_call_local::<true>(*v, 0, ScalarValues { acc32: *acc32, acc64: *acc64 })?),
             ReturnCallSelf => dispatch_flow!({ executor.exec_return_call_self(ScalarValues { acc32: *acc32, acc64: *acc64 }); ExecFlow::Jump(0) }),
+            ReturnCallSelfLocalPair32(first, second) => dispatch_flow!({ executor.exec_return_call_self_local_pair32(*first, *second); ExecFlow::Jump(0) }),
             ReturnCallIndirect(arg) => {
                 let indices = executor.operand64(arg.indices);
                 dispatch_flow!(executor.exec_call_indirect::<true>(indices.a(), indices.b(), arg.flags, 0, ScalarValues { acc32: *acc32, acc64: *acc64 })?);
@@ -240,6 +243,10 @@ macro_rules! instruction_handlers {
             BrOnCast(idx) => exec_branch!(executor.exec_br_on_cast::<false>(*idx)),
             BrOnCastFail(idx) => exec_branch!(executor.exec_br_on_cast::<true>(*idx)),
             JumpIfLocalZero32(arg) => exec_branch!(executor.exec_jump_if_local::<Value32, true>(arg.local).then_some(arg.target_ip as usize)),
+            JumpIfBitClear32(arg) => exec_branch!((!executor.exec_test_local_bit32(*acc32, arg.local)).then_some(arg.target_ip as usize)),
+            JumpIfBitSet32(arg) => exec_branch!(executor.exec_test_local_bit32(*acc32, arg.local).then_some(arg.target_ip as usize)),
+            JumpIfBitClear64(arg) => exec_branch!((!executor.exec_test_local_bit64(*acc64, arg.local)).then_some(arg.target_ip as usize)),
+            JumpIfBitSet64(arg) => exec_branch!(executor.exec_test_local_bit64(*acc64, arg.local).then_some(arg.target_ip as usize)),
             JumpIfLocalNonZero32(arg) => exec_branch!(executor.exec_jump_if_local::<Value32, false>(arg.local).then_some(arg.target_ip as usize)),
             JumpIfLocalZero64(arg) => exec_branch!(executor.exec_jump_if_local::<Value64, true>(arg.local).then_some(arg.target_ip as usize)),
             JumpIfLocalNonZero64(arg) => exec_branch!(executor.exec_jump_if_local::<Value64, false>(arg.local).then_some(arg.target_ip as usize)),
@@ -362,6 +369,7 @@ macro_rules! instruction_handlers {
                 *acc64 = match (*outer, *inner) {
                     (BinOp::IAdd, BinOp::IAdd) => acc64.wrapping_add(lhs.wrapping_add(rhs)),
                     (BinOp::IXor, BinOp::IXor) => *acc64 ^ (lhs ^ rhs),
+                    (BinOp::FAdd, BinOp::FSub) => (f64::from_bits(*acc64) + (f64::from_bits(lhs) - f64::from_bits(rhs))).to_bits(),
                     _ => outer.exec(*acc64, inner.exec(lhs, rhs)),
                 };
             },
@@ -370,11 +378,19 @@ macro_rules! instruction_handlers {
             BinOpLocalSet32(op, local, dst) => write_result!(local u32, *dst, op.exec(*acc32, Value32::local_get(&executor.value_stack, &executor.cf, *local))),
             BinOpLocalSet64(op, local, dst) => write_result!(local u64, *dst, op.exec(*acc64, Value64::local_get(&executor.value_stack, &executor.cf, *local))),
             BinOpLocalTee32(op, local, dst) => write_result!(tee u32, *dst, op.exec(*acc32, Value32::local_get(&executor.value_stack, &executor.cf, *local))),
-            BinOpLocalTee64(op, local, dst) => write_result!(tee u64, *dst, op.exec(*acc64, Value64::local_get(&executor.value_stack, &executor.cf, *local))),
+            BinOpLocalTee64(op, local, dst) => {
+                let rhs = Value64::local_get(&executor.value_stack, &executor.cf, *local);
+                write_result!(tee u64, *dst, executor.exec_tee_binop64(*op, *acc64, rhs));
+            },
             BinOpLocalLocalSet32(packed) => { let arg = executor.operand64(packed.index); write_result!(local u32, arg.c(), executor.exec_binop_local_local::<Value32>(packed.op, arg.a(), arg.b())); },
             BinOpLocalLocalSet64(packed) => { let arg = executor.operand64(packed.index); write_result!(local u64, arg.c(), executor.exec_binop_local_local::<Value64>(packed.op, arg.a(), arg.b())); },
             BinOpLocalLocalTee32(packed) => { let arg = executor.operand64(packed.index); write_result!(tee u32, arg.c(), executor.exec_binop_local_local::<Value32>(packed.op, arg.a(), arg.b())); },
-            BinOpLocalLocalTee64(packed) => { let arg = executor.operand64(packed.index); write_result!(tee u64, arg.c(), executor.exec_binop_local_local::<Value64>(packed.op, arg.a(), arg.b())); },
+            BinOpLocalLocalTee64(packed) => {
+                let arg = executor.operand64(packed.index);
+                let lhs = Value64::local_get(&executor.value_stack, &executor.cf, arg.a());
+                let rhs = Value64::local_get(&executor.value_stack, &executor.cf, arg.b());
+                write_result!(tee u64, arg.c(), executor.exec_tee_binop64(packed.op, lhs, rhs));
+            },
             BinOpLocalConstSet32(packed) => { let arg = executor.operand64(packed.index); write_result!(local u32, arg.b(), executor.exec_binop_local_const::<Value32>(packed.op, arg.a(), arg.c())); },
             BinOpLocalConstSet64(packed) => { let arg = executor.operand128(packed.index); write_result!(local u64, arg.b(), executor.exec_binop_local_const::<Value64>(packed.op, arg.a(), arg.c())); },
             BinOpLocalConstTee32(packed) => { let arg = executor.operand64(packed.index); write_result!(tee u32, arg.b(), executor.exec_binop_local_const::<Value32>(packed.op, arg.a(), arg.c())); },
@@ -410,6 +426,8 @@ macro_rules! instruction_handlers {
             I64Store32LocalLocal(arg) => executor.exec_store_local_value::<_, 4>(arg.memory_arg_idx, arg.local1, Value64::local_get(&executor.value_stack, &executor.cf, u16::from(arg.local2)) as u32)?,
             I32LoadLocal(arg) => *acc32 = executor.exec_load_local_value::<u32, 4>(arg.memory_arg_idx, arg.local1)?,
             I32LoadLocalCompact(arg) => *acc32 = executor.exec_i32_load_local_compact(arg.local, arg.offset)?,
+            I32LoadLocalScaledMem0(offset, base, index, shift) =>
+                *acc32 = executor.exec_i32_load_local_scaled_mem0(*offset, *base, *index, *shift)?,
             LoadLocalBinOp32(packed) => {
                 let arg = executor.operand64(packed.index);
                 let index = Operand64Idx::new(arg.c());
@@ -655,6 +673,16 @@ macro_rules! instruction_handlers {
             // Core memory load/store operations
             I32Store(arg) => exec_store!(arg, *acc32, false, 4),
             I64Store(arg) => exec_store!(arg, *acc64, true, 8),
+            I64StoreMem0(offset) => {
+                executor.exec_store_mem0::<_, 8>(*acc32, *offset, *acc64)?;
+                *acc32 = 0;
+                *acc64 = 0;
+            },
+            I32StoreMem0(offset) => {
+                let base = Value32::stack_pop(&mut executor.value_stack);
+                executor.exec_store_mem0::<_, 4>(base, *offset, *acc32)?;
+                *acc32 = 0;
+            },
             F32Store(arg) => exec_store!(arg, *acc32, false, 4),
             F64Store(arg) => exec_store!(arg, *acc64, true, 8),
             I32Store8(arg) => exec_store!(arg, *acc32 as u8, false, 1),
@@ -664,6 +692,10 @@ macro_rules! instruction_handlers {
             I64Store32(arg) => exec_store!(arg, *acc64 as u32, true, 4),
             I32Load(arg) => exec_load!(arg, u32, 4 => 32, u32),
             I64Load(arg) => exec_load!(arg, u64, 8 => 64, u64),
+            I64LoadMem0(offset) => {
+                *acc64 = executor.exec_load_mem0::<u64, 8>(*acc32, *offset)?;
+                *acc32 = 0;
+            },
             F32Load(arg) => exec_load!(arg, u32, 4 => 32, u32),
             F64Load(arg) => exec_load!(arg, u64, 8 => 64, u64),
             I32Load8S(arg) => exec_load!(arg, i8, 1 => 32, i32),

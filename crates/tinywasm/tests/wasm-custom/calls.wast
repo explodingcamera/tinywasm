@@ -58,3 +58,22 @@
     (local.set $scratch (i64.const 99))
     (return_call $run (i32.const 0) (local.get $arg))))
 (assert_return (invoke "self-tail" (i32.const 1) (i64.const 42)) (i64.const 42))
+
+;; The reused frame must read both source locals before overwriting either parameter.
+(module
+  (func $swap (export "self-tail-swap") (param $a i32) (param $b i32) (result i32 i32)
+    (if (i32.eq (local.get $a) (i32.const 1))
+      (then (return_call $swap (local.get $b) (local.get $a))))
+    (local.get $a)
+    (local.get $b)))
+(assert_return (invoke "self-tail-swap" (i32.const 1) (i32.const 42)) (i32.const 42) (i32.const 1))
+
+;; Ordinary calls keep earlier caller operands live across entry and resumption.
+(module
+  (func $count (param $n i32) (result i32)
+    (if (i32.eqz (local.get $n)) (then (return (i32.const 0))))
+    (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+    (i32.add (i32.const 1) (call $count (local.get $n))))
+  (func (export "call-from-local") (param i32) (result i32)
+    (i32.add (i32.const 100) (call $count (local.get 0)))))
+(assert_return (invoke "call-from-local" (i32.const 4)) (i32.const 104))

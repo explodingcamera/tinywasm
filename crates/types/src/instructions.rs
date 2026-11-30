@@ -401,14 +401,10 @@ define_instructions! {
     Return64,
     Return128,
     Call(FuncAddr),
-    CallSelf,
     CallIndirect(CallIndirectArg),
-    CallIndirectInline(CallIndirectInlineArg),
     CallRef(CallRefArg),
     ReturnCall(FuncAddr),
-    ReturnCallSelf,
     ReturnCallIndirect(CallIndirectArg),
-    ReturnCallIndirectInline(CallIndirectInlineArg),
     ReturnCallRef(CallRefArg),
     Throw(TagAddr),
     ThrowRef,
@@ -661,9 +657,24 @@ define_instructions! {
     I64XorLocalLocalRotlConst(LocalAddr, LocalAddr, u8) => [stack -> S64] @value [NoLocalWrites],
     CmpLocalLocal32(CmpOp, LocalAddr, LocalAddr) => [-> S32], CmpLocalLocal64(CmpOp, LocalAddr, LocalAddr) => [-> S32],
 
+    // > Specialized call instructions
+    CallSelf,
+    CallLocal(FuncAddr), // Ordinal among defined functions, excluding imports.
+    CallSelfWithLocal32(LocalAddr), // Argument read from a 32-bit caller local.
+    CallLocalWithLocal32(LocalAddr, FuncAddr), // Caller local and ordinal of a defined function.
+    CallIndirectInline(CallIndirectInlineArg),
+    ReturnCallSelf,
+    ReturnCallLocal(FuncAddr), // Ordinal among defined functions, excluding imports.
+    ReturnCallSelfLocalPair32(LocalAddr, LocalAddr),
+    ReturnCallIndirectInline(CallIndirectInlineArg),
+
     // > Specialized branch instructions
     JumpIfLocalZero32(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip], JumpIfLocalNonZero32(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip],
     JumpIfLocalZero64(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip], JumpIfLocalNonZero64(TargetLocalArg) @value [NoLocalWrites] @target [inline arg => arg.target_ip],
+    JumpIfBitClear32(TargetLocalArg) => [branch S32] @value [NoLocalWrites] @target [inline arg => arg.target_ip],
+    JumpIfBitSet32(TargetLocalArg) => [branch S32] @value [NoLocalWrites] @target [inline arg => arg.target_ip],
+    JumpIfBitClear64(TargetLocalArg) => [branch S64] @value [NoLocalWrites] @target [inline arg => arg.target_ip],
+    JumpIfBitSet64(TargetLocalArg) => [branch S64] @value [NoLocalWrites] @target [inline arg => arg.target_ip],
     JumpCmpAccConst32(PackedOp64<CmpOp, (u32, i32)>) => [branch S32] @value [NoLocalWrites] @target [pool64 packed => packed.index], JumpCmpAccConst64(PackedOp128<CmpOp, (u32, i64)>) => [branch S64] @value [NoLocalWrites] @target [pool128 packed => packed.index],
     JumpFCmpAccConst32(PackedOp64<(FloatCmpOp, bool), (u32, i32)>) => [branch S32] @value [NoLocalWrites] @target [pool64 packed => packed.index],
     JumpFCmpAccConst64(PackedOp128<(FloatCmpOp, bool), (u32, i64)>) => [branch S64] @value [NoLocalWrites] @target [pool128 packed => packed.index],
@@ -690,9 +701,14 @@ define_instructions! {
     I32LoadLocalTeeJump(PackedOp128<bool, MemoryLocalJumpOperand>) @target [pool128 packed => packed.index],
 
     // > Specialized memory instructions
+    I32StoreMem0(u16) => [stack S32 ->],
+    I64StoreMem0(u16) => [S32, S64 ->],
+    I64LoadMem0(u16) => [S32 -> S64],
     IncMemoryLocal32(MemoryLocalArg) => [->] @value [NoLocalWrites], IncMemoryLocal64(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I32StoreLocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I64StoreLocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
+    I32StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
+    I64StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
     V128StoreLocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I32Store8LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites], I32Store16LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
     I64Store8LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites], I64Store16LocalLocal(MemoryLocalArg) => [->] @value [NoLocalWrites],
@@ -702,6 +718,9 @@ define_instructions! {
     I32Load8SLocalAdd(MemoryLocalArg) => [-> S32], I32Load8ULocalAdd(MemoryLocalArg) => [-> S32],
     I32Load16SLocalAdd(MemoryLocalArg) => [-> S32], I32Load16ULocalAdd(MemoryLocalArg) => [-> S32],
     I32LoadLocalCompact(MemoryLocalCompactArg) => [-> S32],
+    I32LoadLocalScaledMem0(u16, u8, u8, u8) => [-> S32],
+    I32Load8ULocalAddCompact(u16, u8, u8) => [-> S32],
+    CopyByteLocalAdd(u8, u8, u8) => [->] @value [NoLocalWrites],
     I32Load8SLocal(MemoryLocalArg) => [-> S32], I32Load8ULocal(MemoryLocalArg) => [-> S32],
     I32Load16SLocal(MemoryLocalArg) => [-> S32], I32Load16ULocal(MemoryLocalArg) => [-> S32],
     I32LoadLocalTee(MemoryLocalArg) => [-> S32] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard I32LoadLocalSet,
@@ -714,6 +733,8 @@ define_instructions! {
     I32Load8ULocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Inline(arg.local2 as u16)],
     I32Load16SLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Inline(arg.local2 as u16)],
     I32Load16ULocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S32, LocalDestination::Inline(arg.local2 as u16)],
+    I64LoadLocalTee(MemoryLocalArg) => [-> S64] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard I64LoadLocalSet,
+    I64LoadLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Inline(arg.local2 as u16)],
     V128LoadLocalTee(MemoryLocalArg) => [-> S128] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard V128LoadLocalSet,
     V128LoadLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S128, LocalDestination::Inline(arg.local2 as u16)],
     LoadLocalBinOp32(PackedOp64<(LoadKind32, BinOp), (u8, u16, u32)>) => [-> S32],
@@ -733,14 +754,6 @@ define_instructions! {
     Checkpoint,
     Spill32 => [S32 ->], Spill64 => [S64 ->], Spill128 => [S128 ->],
     Reload32 => [-> S32], Reload64 => [-> S64], Reload128 => [-> S128],
-    I32Load8ULocalAddCompact(u16, u8, u8) => [-> S32],
-    CopyByteLocalAdd(u8, u8, u8) => [->] @value [NoLocalWrites],
-    I32StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
-    I64StoreLocalCompact(u16, u8, u8) => [->] @value [NoLocalWrites],
-    I64LoadLocalTee(MemoryLocalArg) => [-> S64] @value [LocalResult(arg) => LocalDestination::Inline(arg.local2 as u16)] @discard I64LoadLocalSet,
-    I64LoadLocalSet(MemoryLocalArg) => [->] @value [LocalWrite(arg) => ValueLane::S64, LocalDestination::Inline(arg.local2 as u16)],
-    CallLocal(FuncAddr), // Ordinal among defined functions, excluding imports.
-    ReturnCallLocal(FuncAddr), // Ordinal among defined functions, excluding imports.
 }
 
 const _: () = assert!(core::mem::size_of::<Instruction>() == 8);

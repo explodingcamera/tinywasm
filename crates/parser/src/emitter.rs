@@ -201,13 +201,11 @@ impl Emitter {
     pub(crate) fn emit_call(
         &mut self,
         instruction: Instruction,
-        inputs: ValueLanes,
+        inputs: &[ValueLane],
+        selector: Option<ValueLane>,
         outputs: &[ValueLane],
     ) -> Result<()> {
         self.seal_jump()?;
-        self.commit(self.pending.len)?;
-        self.checkpoint();
-        self.values.prepare_call(inputs, &mut self.instructions);
         let instruction = match instruction {
             Instruction::Call(address) if self.select && address == self.self_func_addr => Instruction::CallSelf,
             Instruction::Call(address) if self.select && address >= self.imported_func_count => {
@@ -221,6 +219,47 @@ impl Emitter {
             }
             _ => instruction,
         };
+        let instruction = match instruction {
+            Instruction::CallSelf | Instruction::CallLocal(_) if inputs == [ValueLane::S32] => {
+                if let Some([Instruction::LocalGet32(local)]) = self.pending.suffix() {
+                    self.pending.replace::<1, 0>([]);
+                    if let Instruction::CallLocal(ordinal) = instruction {
+                        Instruction::CallLocalWithLocal32(local, ordinal)
+                    } else {
+                        Instruction::CallSelfWithLocal32(local)
+                    }
+                } else {
+                    instruction
+                }
+            }
+            Instruction::ReturnCallSelf if inputs == [ValueLane::S32, ValueLane::S32] => {
+                if let Some([Instruction::LocalGet32(first), Instruction::LocalGet32(second)]) = self.pending.suffix() {
+                    self.pending.replace::<2, 0>([]);
+                    Instruction::ReturnCallSelfLocalPair32(first, second)
+                } else {
+                    instruction
+                }
+            }
+            _ => instruction,
+        };
+        self.commit(self.pending.len)?;
+        self.checkpoint();
+        match instruction {
+            Instruction::ReturnCallSelfLocalPair32(..) => {
+                // Any earlier operand values are discarded when the frame restarts.
+                self.values = ValueTracker::default();
+            }
+            Instruction::CallSelfWithLocal32(_) | Instruction::CallLocalWithLocal32(..) => {
+                self.values.spill_all(&mut self.instructions);
+            }
+            _ => {
+                let mut lanes = ValueLanes::EMPTY;
+                for lane in inputs.iter().copied().chain(selector) {
+                    lanes = lanes.with(lane);
+                }
+                self.values.prepare_call(lanes, &mut self.instructions);
+            }
+        }
         self.instructions.push(instruction);
         if self.instructions.len() > u32::MAX as usize {
             return Err(ParseError::Other("function body is too large"));

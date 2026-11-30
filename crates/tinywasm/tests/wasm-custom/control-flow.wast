@@ -35,6 +35,30 @@
 (assert_return (invoke "compare-eqz-br-if" (i32.const 1) (i32.const 2)) (i32.const 2))
 (assert_return (invoke "compare-eqz-br-if" (i32.const 2) (i32.const 1)) (i32.const 3))
 
+;; Bit-test branches mask the shift count and preserve values in the other lane.
+(module
+  (global $bits32 i32 (i32.const -2147483648))
+  (global $bits64 i64 (i64.const -9223372036854775808))
+
+  (func (export "bit-test32") (param $shift i32) (result i64 i32)
+    i64.const 42
+    (if (result i32)
+      (i32.and (i32.shr_u (global.get $bits32) (local.get $shift)) (i32.const 1))
+      (then (i32.const 1))
+      (else (i32.const 0))))
+
+  (func (export "bit-test64") (param $shift i64) (result i32 i64)
+    i32.const 42
+    (if (result i64)
+      (i64.eqz (i64.and (i64.shr_u (global.get $bits64) (local.get $shift)) (i64.const 1)))
+      (then (i64.const 0))
+      (else (i64.const 1)))))
+
+(assert_return (invoke "bit-test32" (i32.const 63)) (i64.const 42) (i32.const 1))
+(assert_return (invoke "bit-test32" (i32.const 62)) (i64.const 42) (i32.const 0))
+(assert_return (invoke "bit-test64" (i64.const 127)) (i32.const 42) (i64.const 1))
+(assert_return (invoke "bit-test64" (i64.const 126)) (i32.const 42) (i64.const 0))
+
 ;; A result-carrying branch from the then arm bypasses the else arm.
 (module
   (func (export "if-then-branch") (param i32 i32) (result i32)

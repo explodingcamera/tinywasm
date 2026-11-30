@@ -87,6 +87,21 @@ impl ValueStack {
         Ok(base)
     }
 
+    /// Reserves a frame before writing its only parameter into the first 32-bit local.
+    #[inline(always)]
+    pub(crate) fn enter_locals_with_arg32(
+        &mut self,
+        locals: &ValueCounts,
+        max_stack: &ValueCounts,
+        argument: u32,
+    ) -> Result<StackBase, Trap> {
+        let base = self.base();
+        let end = self.prepare_locals(base, locals, max_stack)?;
+        self.stack_32.push(argument);
+        self.initialize_locals(end);
+        Ok(base)
+    }
+
     /// Moves tail-call arguments into the target frame and zeros its non-parameter locals.
     #[inline]
     pub(crate) fn enter_tail_locals(
@@ -115,6 +130,20 @@ impl ValueStack {
         self.stack_64.replace_params(base.s64 as usize, params.c64 as usize, arguments.acc64);
         self.stack_128.truncate_keep(base.s128 as usize, params.c128 as usize);
         if locals != params {
+            self.initialize_locals(base.with_locals(locals));
+        }
+    }
+
+    /// Restarts the current frame with two 32-bit arguments read directly from its locals.
+    #[inline]
+    pub(crate) fn restart_locals_from_pair32(&mut self, base: StackBase, locals: ValueCounts, first: u16, second: u16) {
+        let start = base.s32 as usize;
+        let first = *self.stack_32.get(start + first as usize);
+        let second = *self.stack_32.get(start + second as usize);
+        self.stack_32.set(start, first);
+        self.stack_32.set(start + 1, second);
+        self.truncate_to_base(StackBase { s32: base.s32 + 2, ..base });
+        if locals != (ValueCounts { c32: 2, c64: 0, c128: 0 }) {
             self.initialize_locals(base.with_locals(locals));
         }
     }

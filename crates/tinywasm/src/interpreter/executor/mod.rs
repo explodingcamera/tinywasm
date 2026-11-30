@@ -140,6 +140,18 @@ impl<'store> Executor<'store> {
     }
 
     #[inline(always)]
+    fn exec_test_local_bit32(&self, value: u32, local: u16) -> bool {
+        let bit = Value32::local_get(&self.value_stack, &self.cf, local);
+        value.wrapping_shr(bit) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn exec_test_local_bit64(&self, value: u64, local: u16) -> bool {
+        let bit = Value64::local_get(&self.value_stack, &self.cf, local);
+        value.wrapping_shr(bit as u32) & 1 != 0
+    }
+
+    #[inline(always)]
     fn charge_call_fuel(&mut self, total_fuel_cost: u32) {
         if matches!(self.budget, Budget::Fuel) {
             let extra = match self.config.fuel_policy {
@@ -710,9 +722,37 @@ impl<'store> Executor<'store> {
         Ok(())
     }
 
+    fn exec_call_with_local32<const SELF: bool>(
+        &mut self,
+        local: u16,
+        ordinal: FuncAddr,
+        return_instr_ptr: usize,
+    ) -> ExecResult<ExecFlow> {
+        self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
+        self.call_stack.reserve_frame()?;
+        let (address, function) = if SELF {
+            (self.cf.func_addr, self.func)
+        } else {
+            let address = self.module.resolve_local_func_addr(ordinal);
+            (address, self.code.funcs.wasm(address).func.as_ref())
+        };
+        let argument = Value32::local_get(&self.value_stack, &self.cf, local);
+        let base = self.value_stack.enter_locals_with_arg32(&function.locals, &function.max_stack, argument)?;
+        self.call_stack.push(self.cf, return_instr_ptr);
+        self.cf = CallFrame::new(address, base);
+        self.func = function;
+        Ok(ExecFlow::Jump(0))
+    }
+
     fn exec_return_call_self(&mut self, arguments: ScalarValues) {
         self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
         self.value_stack.restart_locals(self.cf.locals_base, self.func.params, self.func.locals, arguments);
+        self.cf.instr_ptr = 0;
+    }
+
+    fn exec_return_call_self_local_pair32(&mut self, first: u16, second: u16) {
+        self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
+        self.value_stack.restart_locals_from_pair32(self.cf.locals_base, self.func.locals, first, second);
         self.cf.instr_ptr = 0;
     }
 
@@ -902,10 +942,12 @@ impl<'store> Executor<'store> {
         let previous = self.cf.instr_ptr.checked_sub(1).and_then(|ip| self.instructions().get(ip));
         let type_addr = match previous {
             Some(Instruction::Call(index)) => self.code.funcs.type_addr(self.module.resolve_func_addr(*index)),
-            Some(Instruction::CallLocal(index)) => {
+            Some(Instruction::CallLocal(index) | Instruction::CallLocalWithLocal32(_, index)) => {
                 self.code.funcs.type_addr(self.module.resolve_local_func_addr(*index))
             }
-            Some(Instruction::CallSelf) => self.code.funcs.type_addr(self.cf.func_addr),
+            Some(Instruction::CallSelf | Instruction::CallSelfWithLocal32(_)) => {
+                self.code.funcs.type_addr(self.cf.func_addr)
+            }
             Some(Instruction::CallIndirect(arg)) => {
                 self.module.resolve_type_addr(arg.indices.resolve(&self.func.data).a())
             }
@@ -995,14 +1037,39 @@ impl<'store> Executor<'store> {
         })
     }
 
+    #[inline(always)]
+    fn exec_tee_binop64(&self, op: BinOp, lhs: u64, rhs: u64) -> u64 {
+        if op == BinOp::FMul { (f64::from_bits(lhs) * f64::from_bits(rhs)).to_bits() } else { op.exec(lhs, rhs) }
+    }
+
     /// Loads a wasm32 memory-zero value without resolving an operand pool entry.
     #[inline(always)]
     fn exec_i32_load_local_compact(&mut self, local: u16, offset: u16) -> ExecResult<u32> {
-        let base = Value32::local_get(&self.value_stack, &self.cf, local) as usize;
-        let address = self.mem_addr(0);
-        crate::store::with_memory!(self.state, address, |mem, kind| {
-            let address = cold_err!(mem.effective_addr::<4>(base, u64::from(offset)))?;
-            cold_err!(u32::load_at(mem, address))
+        let base = Value32::local_get(&self.value_stack, &self.cf, local);
+        self.exec_load_mem0::<u32, 4>(base, offset)
+    }
+
+    #[inline(always)]
+    fn exec_i32_load_local_scaled_mem0(&mut self, offset: u16, base: u8, index: u8, shift: u8) -> ExecResult<u32> {
+        let base = Value32::local_get(&self.value_stack, &self.cf, u16::from(base));
+        let index = Value32::local_get(&self.value_stack, &self.cf, u16::from(index));
+        let address = base.wrapping_add(index.wrapping_shl(u32::from(shift)));
+        self.exec_load_mem0::<u32, 4>(address, offset)
+    }
+
+    #[inline(always)]
+    fn exec_load_mem0<T: MemValue<N>, const N: usize>(&mut self, base: u32, offset: u16) -> ExecResult<T> {
+        crate::store::with_memory!(self.state, self.mem0, |mem, kind| {
+            let address = cold_err!(mem.effective_addr::<N>(base as usize, u64::from(offset)))?;
+            cold_err!(T::load_at(mem, address))
+        })
+    }
+
+    #[inline(always)]
+    fn exec_store_mem0<T: MemValue<N>, const N: usize>(&mut self, base: u32, offset: u16, value: T) -> ExecResult<()> {
+        crate::store::with_memory!(self.state, self.mem0, |mem, kind| {
+            let address = cold_err!(mem.effective_addr::<N>(base as usize, u64::from(offset)))?;
+            cold_err!(value.store_at(mem, address))
         })
     }
 

@@ -217,12 +217,15 @@ families! {
             if (let Some((set, result)) = stored_result(data, value, address, memory, ValueLane::S32)
                 && let Some(store) = scalar_store_locals(data, memory, address, result, ValueLane::S32)?) =>
             [set, store],
+        [_] if (let Some(offset) = inline_memory_offset(data, memory)) => [I32StoreMem0(offset)],
     }
     store64(tail, data, memory: MemoryArg) {
         // The load and tee touch only the value lane after consuming the source address.
         // Delay rereading the store address so it survives in the other accumulator.
-        [address @ LocalGet32(_), source @ I32AddLocalConst(_), load @ (I64Load(arg) | F64Load(arg)), tee @ LocalTee64(_), store]
-            if (!memory.address64 && !arg.address64) => [source, load, tee, address, store],
+        [address @ LocalGet32(_), source @ I32AddLocalConst(_), load, tee @ LocalTee64(_), store]
+            if (!memory.address64 && (matches!(load, I64LoadMem0(_))
+                || matches!(load, I64Load(arg) | F64Load(arg) if !arg.address64))) =>
+            [source, load, tee, address, inline_memory_offset(data, memory).map_or(store, I64StoreMem0)],
         [F64Mul, F64Add, _] => [F64MulAddStore(memory)],
         [Select64, _] => [SelectStore64(memory.memory_arg_idx)],
         [LocalGet32(addr) | LocalGet64(addr), I64LoadLocal(arg), I64AddConst(one), _]
@@ -235,6 +238,7 @@ families! {
             if (let Some((set, result)) = stored_result(data, value, address, memory, ValueLane::S64)
                 && let Some(store) = scalar_store_locals(data, memory, address, result, ValueLane::S64)?) =>
             [set, store],
+        [_] if (let Some(offset) = inline_memory_offset(data, memory)) => [I64StoreMem0(offset)],
     }
     store_local(tail, data, make: fn(MemoryLocalArg) -> Instruction, width64: bool, memory: MemoryArg) {
         [BinOpLocalLocal32(BinOp::IAdd, dst, index), I32Load8ULocalAddCompact(0, src, src_index), I32Store8(_)]
@@ -403,6 +407,10 @@ families! {
     }
     load(tail, data, instruction: impl FnOnce(MemoryLocalArg) -> Instruction,
         add_instruction: impl FnOnce(MemoryLocalArg) -> Instruction, memory: MemoryArg) {
+        [LocalGet32(base), I32AddLocalShl(index, shift), I32Load(_) | F32Load(_)]
+            if (let (Ok(base), Ok(index)) = (u8::try_from(base), u8::try_from(index))
+                && let Some(offset) = inline_memory_offset(data, memory)) =>
+            [I32LoadLocalScaledMem0(offset, base, index, shift)],
         [BinOpLocalLocal32(BinOp::IAdd, left, right), I32Load8U(_)]
             if (let (Ok(left), Ok(right)) = (u8::try_from(left), u8::try_from(right))
                 && let Some(offset) = inline_memory_offset(data, memory)) =>
@@ -417,6 +425,8 @@ families! {
             [I32LoadLocalCompact(MemoryLocalCompactArg { local, offset })],
         [LocalGet32(local) | LocalGet64(local), _]
             if (let Some(arg) = memory_locals(data, memory, local, 0)?) => [instruction(arg)],
+        [I64Load(_) | F64Load(_)] if (let Some(offset) = inline_memory_offset(data, memory)) =>
+            [I64LoadMem0(offset)],
     }
     store128(tail, data, memory: MemoryArg) {
         [LocalGet32(addr) | LocalGet64(addr), LocalGet128(value), _]
@@ -426,6 +436,16 @@ families! {
             [set, V128StoreLocalLocal(arg)],
     }
     conditional_rules(tail, data, on_zero: bool, target: u32) {
+        [BinOpLocal32(BinOp::IShrU, local), I32AndConst(1), _] => [{
+            let arg = TargetLocalArg { target_ip: target, local };
+            if on_zero { JumpIfBitClear32(arg) } else { JumpIfBitSet32(arg) }
+        }],
+        [BinOpLocal64(BinOp::IShrU, local), BinOpConst64(mask), I64Eqz, _]
+            if (mask.op == BinOp::IAnd && data.operand64(mask.index).value() == 1) => [{
+                let arg = TargetLocalArg { target_ip: target, local };
+                // The Wasm branch tests the boolean from i64.eqz.
+                if on_zero { JumpIfBitSet64(arg) } else { JumpIfBitClear64(arg) }
+            }],
         [constant, raw_cmp, _]
             if (let Some(jump) = float_const_jump(data, target, constant, raw_cmp, on_zero)?) => [jump],
         [I32AddConst(value), _] =>

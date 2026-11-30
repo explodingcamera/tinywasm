@@ -1641,11 +1641,7 @@ impl<'a> FunctionBuilder<'a> {
             self.pop_sizes(&[lane])?;
         }
         self.apply_effect(inputs, outputs)?;
-        let mut lanes = tinywasm_types::ValueLanes::EMPTY;
-        for lane in inputs.iter().copied().chain(selector) {
-            lanes = lanes.with(lane);
-        }
-        self.emitter.emit_call(instruction, lanes, outputs)
+        self.emitter.emit_call(instruction, inputs, selector, outputs)
     }
 
     /// Applies stack effects and seals a helper's materialized-stack boundary.
