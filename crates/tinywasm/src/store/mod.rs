@@ -738,12 +738,28 @@ impl Store {
         Ok(())
     }
 
-    /// Allocates all data segments before applying initialization effects.
-    pub(crate) fn alloc_data(&mut self, data: &[Data]) -> Box<[DataAddr]> {
-        let start = self.state.data.len() as DataAddr;
+    /// Allocates data slots and retains passive segments before initialization.
+    pub(crate) fn alloc_data(&mut self, data: &[Data]) -> Range<DataAddr> {
+        let start = DataAddr::try_from(self.state.data.len()).expect("too many data segments");
+        let count = DataAddr::try_from(data.len()).expect("too many data segments");
+        let end = start.checked_add(count).expect("too many data segments");
         self.state.data.reserve_exact(data.len());
-        self.state.data.extend(data.iter().map(|data| DataInstance { data: Some(data.data.clone()) }));
-        (start..start + data.len() as DataAddr).collect()
+        self.state.data.extend(
+            data.iter()
+                .map(|data| DataInstance { data: matches!(data.kind, DataKind::Passive).then(|| data.data.clone()) }),
+        );
+        start..end
+    }
+
+    /// Retains the active segments that were never applied if instantiation traps.
+    #[cold]
+    pub(crate) fn retain_pending_active_data(&mut self, data: &[Data], start: DataAddr) {
+        let instances = &mut self.state.data[start as usize..][..data.len()];
+        for (data, instance) in data.iter().zip(instances) {
+            if matches!(data.kind, DataKind::Active { .. }) {
+                instance.data = Some(data.data.clone());
+            }
+        }
     }
 
     /// Applies data initialization effects in segment order.
@@ -754,11 +770,11 @@ impl Store {
         func_addrs: &[FuncAddr],
         data: &[Data],
         type_addrs: &[TypeAddr],
-        data_addrs: &[DataAddr],
+        data_start: DataAddr,
     ) -> Result<()> {
-        for (i, data) in data.iter().enumerate() {
-            match &data.kind {
-                tinywasm_types::DataKind::Active { mem: mem_addr, offset } => {
+        for (i, segment) in data.iter().enumerate() {
+            if let DataKind::Active { mem: mem_addr, offset } = &segment.kind {
+                let result = (|| {
                     let Some(mem_addr) = mem_addrs.get(*mem_addr as usize) else {
                         return Err(Error::Other(error_message!(
                             "memory not found for data segment" | "memory {mem_addr} not found for data segment {i}"
@@ -777,13 +793,16 @@ impl Store {
                     };
                     let offset = usize::try_from(offset).unwrap_or(usize::MAX);
                     with_memory!(self.state, *mem_addr, |mem, kind| {
-                        mem.write_all(offset, &data.data)
-                            .ok_or_else(|| memory::memory_oob(offset, data.data.len(), mem.len()))
-                    })?;
-                    self.state.data[data_addrs[i] as usize].drop();
+                        mem.write_all(offset, &segment.data)
+                            .ok_or_else(|| memory::memory_oob(offset, segment.data.len(), mem.len()))
+                    })
+                    .map_err(Error::from)
+                })();
+                if let Err(error) = result {
+                    self.retain_pending_active_data(&data[i..], data_start + i as DataAddr);
+                    return Err(error);
                 }
-                tinywasm_types::DataKind::Passive => {}
-            };
+            }
         }
 
         Ok(())

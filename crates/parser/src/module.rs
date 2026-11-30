@@ -134,7 +134,11 @@ impl<'a> ModuleReader<'a> {
                 let mut tables = Vec::with_capacity(reader.count() as usize);
                 for table in reader {
                     let table = table?;
-                    let element_type = convert_ref_type(table.ty.element_type)?;
+                    let element_type = convert_heap_type(
+                        table.ty.element_type.heap_type(),
+                        table.ty.element_type.is_nullable(),
+                        None,
+                    )?;
                     let ty = if table.ty.table64 {
                         TableType::new64(element_type, table.ty.initial, table.ty.maximum)
                     } else {

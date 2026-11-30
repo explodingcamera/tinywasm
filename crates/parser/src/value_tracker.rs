@@ -173,32 +173,31 @@ impl ValueTracker {
 
         self.consume(inputs, instructions);
         if let Some(lane) = output {
-            let read = match value_effect {
-                InstructionValueEffect::Read(source) => Some(source),
-                _ => None,
-            };
+            let lane = lane as usize;
+            let state = &mut self.lanes[lane];
             let source = match value_effect {
+                InstructionValueEffect::Read(source) => {
+                    if optimize && !state.live && state.source == Some(source) {
+                        state.live = true;
+                        return;
+                    }
+                    Some(source)
+                }
                 InstructionValueEffect::LocalResult(destination) => {
                     Some(ValueSource::Local(data.local_destination(destination)))
                 }
-                _ => read,
+                _ => None,
             };
-            let lane = lane as usize;
-            if optimize && !self.lanes[lane].live && read.is_some() && self.lanes[lane].source == read {
-                self.lanes[lane].live = true;
-                return;
+            if state.live {
+                if optimize && let Some(instruction) = instruction.preserving() {
+                    instructions.push(instruction);
+                    state.source = source;
+                    return;
+                }
+                // Cross-width operations must preserve an unrelated destination value.
+                instructions.push([Spill32, Spill64, Spill128][lane]);
             }
-            if self.lanes[lane].live
-                && optimize
-                && let Some(instruction) = instruction.preserving()
-            {
-                instructions.push(instruction);
-                self.lanes[lane].source = source;
-                return;
-            }
-            // Cross-width operations must preserve an unrelated destination value.
-            self.spill(lane, instructions);
-            self.lanes[lane] = LaneState { live: true, source };
+            *state = LaneState { live: true, source };
         } else if value_effect == InstructionValueEffect::Unknown {
             // Other no-result instructions can write locals through pooled operands.
             // Forget aliases until their local-write effects are explicitly modeled.

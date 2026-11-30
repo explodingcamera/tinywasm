@@ -77,7 +77,7 @@ pub(crate) mod visit {
         } $($rest:tt)*) => {
             $(
                 fn $visit(&mut self, heap_type: wasmparser::HeapType) -> Self::Output {
-                    let ty = convert_heap_type(heap_type, $nullable)?;
+                    let ty = convert_heap_type(heap_type, $nullable, None)?;
                     lowering_ops!(@emit self fixed $inputs => $outputs $instr(ty))
                 }
             )*

@@ -3,6 +3,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::ToString;
 use core::hint::cold_path;
+use core::ops::Range;
 use tinywasm_types::*;
 
 use crate::func::{FromWasmValues, IntoWasmValues, WasmTypes};
@@ -72,7 +73,7 @@ struct ModuleInstanceInner {
     global_addrs: Box<[GlobalAddr]>,
     tag_addrs: Box<[TagAddr]>,
     elem_addrs: Box<[ElemAddr]>,
-    data_addrs: Box<[DataAddr]>,
+    data_addrs: Range<DataAddr>,
     func_start: Option<FuncAddr>,
     exports: Shared<[Export]>,
 }
@@ -118,7 +119,11 @@ impl ModuleInstance {
     /// Resolves a module data index to its store address.
     #[inline]
     pub(crate) fn resolve_data_addr(&self, addr: DataAddr) -> DataAddr {
-        self.0.data_addrs.get(addr as usize).copied().unwrap_invariant()
+        let range = &self.0.data_addrs;
+        if addr >= range.end - range.start {
+            crate::invariant_violated();
+        }
+        range.start + addr
     }
 
     /// Resolves a module element index to its store address.
@@ -266,21 +271,25 @@ impl ModuleInstance {
         // Earlier table writes can expose functions even if a later segment traps.
         store.add_instance(instance.clone());
 
-        store.init_elements(
-            &instance.0.table_addrs,
-            &instance.0.func_addrs,
-            &instance.0.global_addrs,
-            &module.elements,
-            &instance.0.type_addrs,
-            &instance.0.elem_addrs,
-        )?;
+        // Segment initialization does not execute guest code or invoke host callbacks.
+        // Successful active data segments can borrow their bytes directly from the module.
+        store
+            .init_elements(
+                &instance.0.table_addrs,
+                &instance.0.func_addrs,
+                &instance.0.global_addrs,
+                &module.elements,
+                &instance.0.type_addrs,
+                &instance.0.elem_addrs,
+            )
+            .inspect_err(|_| store.retain_pending_active_data(&module.data, instance.0.data_addrs.start))?;
         store.init_data(
             &instance.0.mem_addrs,
             &instance.0.global_addrs,
             &instance.0.func_addrs,
             &module.data,
             &instance.0.type_addrs,
-            &instance.0.data_addrs,
+            instance.0.data_addrs.start,
         )?;
         Ok(instance)
     }

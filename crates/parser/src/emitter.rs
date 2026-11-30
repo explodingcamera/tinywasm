@@ -370,7 +370,12 @@ impl Emitter {
                 self.values.emit(instruction, &mut self.instructions, self.select, &self.data);
             }
         }
-        self.pending.instructions.copy_within(count..self.pending.len, 0);
+        // Streaming commits shift a fixed-size tail. Boundary commits leave no suffix.
+        if count != self.pending.len {
+            debug_assert_eq!(count, 1);
+            debug_assert_eq!(self.pending.len, LOOKBEHIND + 1);
+            self.pending.instructions.copy_within(1..=LOOKBEHIND, 0);
+        }
         self.pending.len -= count;
         if self.instructions.len().checked_add(self.pending.len).is_none_or(|len| len > u32::MAX as usize) {
             return Err(ParseError::Other("function body is too large"));

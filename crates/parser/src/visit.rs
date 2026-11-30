@@ -849,7 +849,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
         let field_count = self.metadata.struct_fields(type_index)?.len();
         for field_index in (0..field_count).rev() {
             let size = self.metadata.struct_field(type_index, field_index as u32)?;
-            self.pop_expect(size)?;
+            self.pop_sizes(&[size])?;
         }
         self.push_sizes(&[ValueLane::S32])?;
         self.emitter.emit(Instruction::StructNew(type_index))?;
@@ -877,7 +877,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     fn visit_array_new_fixed(&mut self, type_index: u32, array_size: u32) -> Result<()> {
         let size = self.metadata.array_element_lane(type_index)?;
         for _ in 0..array_size {
-            self.pop_expect(size)?;
+            self.pop_sizes(&[size])?;
         }
         self.push_sizes(&[ValueLane::S32])?;
         let operand = self.push64(Operand64::<(u32, u32)>::new(type_index, array_size))?;
@@ -991,7 +991,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_if(&mut self, ty: wasmparser::BlockType) -> Result<()> {
-        self.pop_expect(ValueLane::S32)?;
+        self.pop_sizes(&[ValueLane::S32])?;
         let else_entry = self.emitter.new_label();
         self.emitter.branch_if(true, else_entry)?;
         self.push_control(BlockKind::If, ty, Some(else_entry))
@@ -999,9 +999,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
 
     fn visit_try_table(&mut self, try_table: wasmparser::TryTable) -> Result<()> {
         let signature = self.block_signature(try_table.ty)?;
-        for &size in signature.params().iter().rev() {
-            self.pop_expect(size)?;
-        }
+        self.pop_sizes(signature.params())?;
         let height = self.operand_stack.len();
         let base = self.lane_counts;
         let entry_unreachable = self.is_unreachable();
@@ -1132,7 +1130,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_br_if(&mut self, depth: u32) -> Result<()> {
-        self.pop_expect(ValueLane::S32)?;
+        self.pop_sizes(&[ValueLane::S32])?;
         let destination = self.branch_destination(depth)?;
         if destination.shape.is_none()
             && let Some(target) = self.branch_label(destination.frame)
@@ -1148,7 +1146,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
 
     fn visit_br_table(&mut self, targets: wasmparser::BrTable<'_>) -> Result<()> {
         let depths = targets.targets().collect::<Result<Vec<_>, wasmparser::Error>>()?;
-        self.pop_expect(ValueLane::S32)?;
+        self.pop_sizes(&[ValueLane::S32])?;
 
         let mut pads = Vec::new();
         let label_count = depths.len().checked_add(1).ok_or(crate::ParseError::Other("branch table is too large"))?;
@@ -1282,7 +1280,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_br_on_null(&mut self, relative_depth: u32) -> Result<()> {
-        self.pop_expect(ValueLane::S32)?;
+        self.pop_sizes(&[ValueLane::S32])?;
         let fallthrough = self.emitter.new_label();
         self.emitter.branch(Instruction::JumpIfRefNonNull(0), fallthrough)?;
         self.emit_branch_transfer(self.branch_destination(relative_depth)?)?;
@@ -1291,13 +1289,13 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_br_on_non_null(&mut self, relative_depth: u32) -> Result<()> {
-        self.pop_expect(ValueLane::S32)?;
+        self.pop_sizes(&[ValueLane::S32])?;
         let fallthrough = self.emitter.new_label();
         self.emitter.branch(Instruction::JumpIfRefNull(0), fallthrough)?;
         self.push_sizes(&[ValueLane::S32])?;
         let destination = self.branch_destination(relative_depth)?;
         self.emit_branch_shape(&destination)?;
-        self.pop_expect(ValueLane::S32)?;
+        self.pop_sizes(&[ValueLane::S32])?;
         self.emit_jump_or_return(destination.frame)?;
         self.emitter.bind(fallthrough)?;
         Ok(())
@@ -1521,14 +1519,12 @@ impl<'a> FunctionBuilder<'a> {
         target: wasmparser::RefType,
         branch_on_fail: bool,
     ) -> Result<()> {
-        self.pop_expect(ValueLane::S32)?;
-        let target = convert_heap_type(target.heap_type(), target.is_nullable())?;
+        self.pop_sizes(&[ValueLane::S32])?;
+        let target = convert_heap_type(target.heap_type(), target.is_nullable(), None)?;
         let fallthrough = self.emitter.new_label();
         let operand = self.emitter.data.push_target64(Operand64::<(u32, u32)>::new(0, target.to_bits()))?;
-        self.emitter.branch(
-            if branch_on_fail { Instruction::BrOnCastFail(operand) } else { Instruction::BrOnCast(operand) },
-            fallthrough,
-        )?;
+        let instr = if branch_on_fail { Instruction::BrOnCastFail(operand) } else { Instruction::BrOnCast(operand) };
+        self.emitter.branch(instr, fallthrough)?;
         self.push_sizes(&[ValueLane::S32])?;
         self.emit_branch_transfer(self.branch_destination(relative_depth)?)?;
         self.emitter.bind(fallthrough)?;
@@ -1580,29 +1576,31 @@ impl<'a> FunctionBuilder<'a> {
         Ok(())
     }
 
-    /// Pops an operand, allowing a polymorphic value at an unreachable frame base.
-    fn pop_expect(&mut self, expected: ValueLane) -> Result<()> {
-        let frame_height = self.control_stack.last().map_or(0, |frame| frame.height);
-        if self.operand_stack.len() == frame_height && self.is_unreachable() {
-            return Ok(());
-        }
-        let actual = self.operand_stack.pop().ok_or(crate::ParseError::Other("logical operand stack underflow"))?;
-        if actual != expected {
-            return Err(crate::ParseError::Other("logical operand width mismatch"));
-        }
-        match actual {
-            ValueLane::S32 => self.lane_counts.c32 -= 1,
-            ValueLane::S64 => self.lane_counts.c64 -= 1,
-            ValueLane::S128 => self.lane_counts.c128 -= 1,
+    /// Pops logical operands in reverse order, allowing polymorphic values at an unreachable frame base.
+    fn pop_sizes(&mut self, sizes: &[ValueLane]) -> Result<()> {
+        let (frame_height, unreachable) =
+            self.control_stack.last().map_or((0, true), |frame| (frame.height, frame.unreachable));
+        for &expected in sizes.iter().rev() {
+            if self.operand_stack.len() == frame_height && unreachable {
+                break;
+            }
+            let actual = self.operand_stack.pop().ok_or(crate::ParseError::Other("logical operand stack underflow"))?;
+            if actual != expected {
+                return Err(crate::ParseError::Other("logical operand width mismatch"));
+            }
+            match actual {
+                ValueLane::S32 => self.lane_counts.c32 -= 1,
+                ValueLane::S64 => self.lane_counts.c64 -= 1,
+                ValueLane::S128 => self.lane_counts.c128 -= 1,
+            }
         }
         Ok(())
     }
 
     /// Applies a declared logical stack effect in WebAssembly operand order.
     fn apply_effect(&mut self, inputs: &[ValueLane], outputs: &[ValueLane]) -> Result<()> {
-        inputs.iter().rev().try_for_each(|&size| self.pop_expect(size))?;
-        self.push_sizes(outputs)?;
-        Ok(())
+        self.pop_sizes(inputs)?;
+        self.push_sizes(outputs)
     }
 
     /// Applies an instruction's stack effect before adding it to the bytecode.
@@ -1640,7 +1638,7 @@ impl<'a> FunctionBuilder<'a> {
         selector: Option<ValueLane>,
     ) -> Result<()> {
         if let Some(lane) = selector {
-            self.pop_expect(lane)?;
+            self.pop_sizes(&[lane])?;
         }
         self.apply_effect(inputs, outputs)?;
         let mut lanes = tinywasm_types::ValueLanes::EMPTY;
@@ -1696,9 +1694,7 @@ impl<'a> FunctionBuilder<'a> {
     /// Enters a control frame with its parameters restored above the saved base.
     fn push_control(&mut self, kind: BlockKind, ty: wasmparser::BlockType, else_entry: Option<LabelId>) -> Result<()> {
         let signature = self.block_signature(ty)?;
-        for &size in signature.params().iter().rev() {
-            self.pop_expect(size)?;
-        }
+        self.pop_sizes(signature.params())?;
         let height = self.operand_stack.len();
         let base = self.lane_counts;
         self.push_sizes(signature.params())?;

@@ -58,7 +58,12 @@ pub(crate) fn convert_module_element(
                 .collect::<Result<Vec<_>>>()?
                 .into_boxed_slice();
 
-            Ok(tinywasm_types::Element { kind, items, ty: convert_ref_type(ty)?, range: element.range })
+            Ok(tinywasm_types::Element {
+                kind,
+                items,
+                ty: convert_heap_type(ty.heap_type(), ty.is_nullable(), None)?,
+                range: element.range,
+            })
         }
     }
 }
@@ -84,7 +89,7 @@ pub(crate) fn convert_module_import(import: wasmparser::Import<'_>) -> Result<Im
     let kind = match import.ty {
         wasmparser::TypeRef::Func(ty) => ImportKind::Function(ty),
         wasmparser::TypeRef::Table(ty) => {
-            let element_type = convert_ref_type(ty.element_type)?;
+            let element_type = convert_heap_type(ty.element_type.heap_type(), ty.element_type.is_nullable(), None)?;
             ImportKind::Table(if ty.table64 {
                 TableType::new64(element_type, ty.initial, ty.maximum)
             } else {
@@ -93,7 +98,7 @@ pub(crate) fn convert_module_import(import: wasmparser::Import<'_>) -> Result<Im
         }
         wasmparser::TypeRef::Memory(ty) => ImportKind::Memory(convert_module_memory(ty)),
         wasmparser::TypeRef::Global(ty) => {
-            ImportKind::Global(GlobalType::new(convert_valtype(&ty.content_type)?, ty.mutable))
+            ImportKind::Global(GlobalType::new(convert_valtype(&ty.content_type, None)?, ty.mutable))
         }
         wasmparser::TypeRef::Tag(ty) => ImportKind::Tag(convert_tag_type(ty)),
         wasmparser::TypeRef::FuncExact(_) => {
@@ -122,7 +127,7 @@ pub(crate) fn convert_module_globals(
     let mut out = Vec::with_capacity(globals.count() as usize);
     for global in globals {
         let global = global?;
-        let ty = convert_valtype(&global.ty.content_type)?;
+        let ty = convert_valtype(&global.ty.content_type, None)?;
         let init = process_const_operators(global.init_expr.get_operators_reader(), global_types)?;
         global_types.push(ty);
         out.push(Global { init, ty: GlobalType::new(ty, global.ty.mutable) });
@@ -259,12 +264,12 @@ pub(crate) fn convert_rec_group(ty: wasmparser::RecGroup, group_start: u32, type
                 let params = ty
                     .params()
                     .iter()
-                    .map(|ty| convert_valtype_in_group(ty, group_start, group_len))
+                    .map(|ty| convert_valtype(ty, Some((group_start, group_len))))
                     .collect::<Result<Vec<_>>>()?;
                 let results = ty
                     .results()
                     .iter()
-                    .map(|ty| convert_valtype_in_group(ty, group_start, group_len))
+                    .map(|ty| convert_valtype(ty, Some((group_start, group_len))))
                     .collect::<Result<Vec<_>>>()?;
                 CompositeType::Func(FuncType::new(&params, &results))
             }
@@ -308,33 +313,19 @@ fn convert_field_type(field: &wasmparser::FieldType, group_start: u32, group_len
     let storage = match &field.element_type {
         wasmparser::StorageType::I8 => StorageType::I8,
         wasmparser::StorageType::I16 => StorageType::I16,
-        wasmparser::StorageType::Val(ty) => StorageType::Value(convert_valtype_in_group(ty, group_start, group_len)?),
+        wasmparser::StorageType::Val(ty) => StorageType::Value(convert_valtype(ty, Some((group_start, group_len)))?),
     };
     Ok(FieldType { storage, mutable: field.mutable })
 }
 
-pub(crate) fn convert_ref_type(ty: wasmparser::RefType) -> Result<RefType> {
-    convert_heap_type(ty.heap_type(), ty.is_nullable())
-}
-
-pub(crate) fn convert_valtype(valtype: &wasmparser::ValType) -> Result<WasmType> {
-    convert_valtype_with_group(valtype, None)
-}
-
-fn convert_valtype_in_group(valtype: &wasmparser::ValType, group_start: u32, group_len: u32) -> Result<WasmType> {
-    convert_valtype_with_group(valtype, Some((group_start, group_len)))
-}
-
-fn convert_valtype_with_group(valtype: &wasmparser::ValType, group: Option<(u32, u32)>) -> Result<WasmType> {
+fn convert_valtype(valtype: &wasmparser::ValType, group: Option<(u32, u32)>) -> Result<WasmType> {
     match valtype {
         wasmparser::ValType::I32 => Ok(WasmType::I32),
         wasmparser::ValType::I64 => Ok(WasmType::I64),
         wasmparser::ValType::F32 => Ok(WasmType::F32),
         wasmparser::ValType::F64 => Ok(WasmType::F64),
         wasmparser::ValType::V128 => Ok(WasmType::V128),
-        wasmparser::ValType::Ref(r) => {
-            Ok(WasmType::Ref(convert_heap_type_with_group(r.heap_type(), r.is_nullable(), group)?))
-        }
+        wasmparser::ValType::Ref(r) => Ok(WasmType::Ref(convert_heap_type(r.heap_type(), r.is_nullable(), group)?)),
     }
 }
 
@@ -355,7 +346,7 @@ pub(crate) fn process_const_operators(
         }
 
         let instr = match op {
-            wasmparser::Operator::RefNull { hty } => ConstInstruction::RefNull(convert_heap_type(hty, true)?),
+            wasmparser::Operator::RefNull { hty } => ConstInstruction::RefNull(convert_heap_type(hty, true, None)?),
             wasmparser::Operator::RefFunc { function_index } => {
                 ConstInstruction::RefFunc(ModuleFuncIdx::new(function_index))
             }
@@ -408,11 +399,7 @@ pub(crate) fn process_const_operators(
     Ok(out.into_boxed_slice())
 }
 
-pub(crate) fn convert_heap_type(heap: wasmparser::HeapType, nullable: bool) -> Result<RefType> {
-    convert_heap_type_with_group(heap, nullable, None)
-}
-
-fn convert_heap_type_with_group(
+pub(crate) fn convert_heap_type(
     heap: wasmparser::HeapType,
     nullable: bool,
     group: Option<(u32, u32)>,
