@@ -150,7 +150,7 @@ macro_rules! impl_internalvalue {
                 #[inline(always)]
                 fn local_get(stack: &ValueStack, frame: &CallFrame, index: LocalAddr) -> Self {
                     let $from_stack_v =
-                        *stack.$stack.get_local(frame.locals_base.$stack_base as usize + index as usize);
+                        *stack.$stack.get(frame.locals_base.$stack_base as usize + index as usize);
                     $from_stack
                 }
 
@@ -158,15 +158,15 @@ macro_rules! impl_internalvalue {
                 fn local_set(stack: &mut ValueStack, frame: &CallFrame, index: LocalAddr, value: Self) {
                     let $to_stack_v = value;
                     let abs_index = frame.locals_base.$stack_base as usize + index as usize;
-                    stack.$stack.set_local(abs_index, $to_stack);
+                    stack.$stack.set(abs_index, $to_stack);
                 }
 
                 #[inline(always)]
                 fn local_copy(stack: &mut ValueStack, frame: &CallFrame, from: LocalAddr, to: LocalAddr) {
                     let from = frame.locals_base.$stack_base as usize + from as usize;
                     let to = frame.locals_base.$stack_base as usize + to as usize;
-                    let value = *stack.$stack.get_local(from);
-                    stack.$stack.set_local(to, value);
+                    let value = *stack.$stack.get(from);
+                    stack.$stack.set(to, value);
                 }
 
                 #[inline(always)]

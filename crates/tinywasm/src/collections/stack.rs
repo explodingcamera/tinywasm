@@ -5,15 +5,11 @@ use crate::{Trap, UnwrapExt};
 
 const MIN_DYNAMIC_CAPACITY: usize = 4;
 
-/// One operand lane with initialized storage and a separate live height.
-///
-/// Only `slots[..top]` contains live values. Slots above it may contain popped values and must not
-/// be read as locals or traced as GC roots. Ordinary pushes use storage reserved at function entry.
+/// One value lane. The vector contains only live values, with spare capacity reserved at frame entry.
 #[derive(Default)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub(crate) struct StackLane<T: Copy + Default> {
     slots: Vec<T>,
-    top: usize,
     max_size: usize,
     dynamic: bool,
 }
@@ -22,43 +18,38 @@ impl<T: Copy + Default> StackLane<T> {
     /// Reserves the configured starting capacity without initializing unused storage.
     pub(crate) fn new(config: StackConfig) -> Self {
         let size = config.initial_size.min(config.max_size).min(u32::MAX as usize);
-        Self { slots: Vec::with_capacity(size), top: 0, max_size: config.max_size, dynamic: config.dynamic }
+        Self { slots: Vec::with_capacity(size), max_size: config.max_size, dynamic: config.dynamic }
     }
 
-    /// Removes live values while retaining initialized storage.
+    /// Removes live values while retaining the allocation.
     pub(crate) fn clear(&mut self) {
-        self.top = 0;
+        self.slots.clear();
     }
 
     /// Returns the number of live values.
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
-        self.top
+        self.slots.len()
     }
 
     /// Returns live values without exposing popped or uninitialized storage.
     pub(crate) fn as_slice(&self) -> &[T] {
-        &self.slots[..self.top]
+        &self.slots
     }
 
     /// Pushes a value within the current function's reservation, without growing the allocation.
     #[inline(always)]
     pub(crate) fn push(&mut self, value: T) {
-        if let Some(slot) = self.slots.get_mut(self.top) {
-            *slot = value;
-        } else {
-            if self.top != self.slots.len() || self.slots.len() == self.slots.capacity() {
-                crate::invariant_violated();
-            }
-            self.slots.push(value);
+        if self.len() == self.slots.capacity() {
+            crate::invariant_violated();
         }
-        self.top += 1;
+        self.slots.push(value);
     }
 
     /// Pushes a host argument or result, growing fallibly if its reservation requires it.
     #[inline(always)]
     pub(crate) fn push_or_grow(&mut self, value: T) -> Result<(), Trap> {
-        let Some(required) = self.top.checked_add(1) else {
+        let Some(required) = self.len().checked_add(1) else {
             return Err(Trap::ValueStackOverflow);
         };
         self.reserve(required)?;
@@ -94,67 +85,73 @@ impl<T: Copy + Default> StackLane<T> {
     /// Removes and returns the last live value.
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> T {
-        let top = self.top.checked_sub(1).unwrap_invariant();
-        let value = *self.slots.get(top).unwrap_invariant();
-        self.top = top;
-        value
+        self.slots.pop().unwrap_invariant()
     }
 
     /// Returns the last live value without removing it.
     #[inline(always)]
     pub(crate) fn last(&self) -> &T {
-        let index = self.top.checked_sub(1).unwrap_invariant();
-        self.get(index)
+        self.slots.last().unwrap_invariant()
     }
 
     /// Returns a live value, rejecting stale slots above the height.
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> &T {
-        let live = self.slots.get(..self.top).unwrap_invariant();
-        live.get(index).unwrap_invariant()
+        self.slots.get(index).unwrap_invariant()
     }
 
     /// Updates a live value, rejecting stale slots above the height.
     #[inline(always)]
     pub(crate) fn set(&mut self, index: usize, value: T) {
-        let live = self.slots.get_mut(..self.top).unwrap_invariant();
-        *live.get_mut(index).unwrap_invariant() = value;
-    }
-
-    /// Reads an initialized local in a validated, entered frame.
-    #[inline(always)]
-    pub(crate) fn get_local(&self, index: usize) -> &T {
-        debug_assert!(index < self.top);
-        self.slots.get(index).unwrap_invariant()
-    }
-
-    /// Writes an initialized local in a validated, entered frame.
-    #[inline(always)]
-    pub(crate) fn set_local(&mut self, index: usize, value: T) {
-        debug_assert!(index < self.top);
         *self.slots.get_mut(index).unwrap_invariant() = value;
     }
 
-    /// Truncates to `n`, preserving up to `end_keep` values from the old tail.
+    /// Moves exactly `keep` live values from the tail to `base`, discarding the intervening slots.
     #[inline(always)]
-    pub(crate) fn truncate_keep(&mut self, n: usize, end_keep: usize) {
-        if n > self.top {
+    pub(crate) fn truncate_keep(&mut self, base: usize, keep: usize) {
+        self.move_tail(base, keep);
+        self.truncate_to(base + keep);
+    }
+
+    #[inline(always)]
+    fn move_tail(&mut self, base: usize, keep: usize) {
+        let top = self.len();
+        let start = top.checked_sub(keep).unwrap_invariant();
+        if base > start {
             crate::invariant_violated();
         }
-        let keep = (self.top - n).min(end_keep);
-        if keep != 0 {
-            self.slots.copy_within(self.top - keep..self.top, n);
+        if keep != 0 && base != start {
+            self.slots.copy_within(start..top, base);
         }
-        self.top = n + keep;
+    }
+
+    /// Moves stacked parameters and writes the accumulator into the existing frame.
+    #[inline(always)]
+    pub(crate) fn replace_params(&mut self, base: usize, count: usize, last: T) {
+        match count {
+            0 => {}
+            1 => self.set(base, last),
+            2 => {
+                let first = *self.last();
+                let pair = self.slots.get_mut(base..base + 2).unwrap_invariant();
+                pair.copy_from_slice(&[first, last]);
+            }
+            _ => {
+                self.move_tail(base, count - 1);
+                self.set(base + count - 1, last);
+            }
+        }
+        self.truncate_to(base + count);
     }
 
     /// Removes live values above `n` without changing storage.
     #[inline(always)]
     pub(crate) fn truncate_to(&mut self, n: usize) {
-        if n > self.top {
+        if n > self.len() {
             crate::invariant_violated();
         }
-        self.top = n;
+        // Draining an exact tail sets the length even when it is already correct.
+        drop(self.slots.drain(n..));
     }
 
     /// Copies a single return value to `n` and publishes its final height once.
@@ -162,7 +159,7 @@ impl<T: Copy + Default> StackLane<T> {
     pub(crate) fn truncate_to_one_tail(&mut self, n: usize) {
         let value = *self.last();
         self.set(n, value);
-        self.top = n + 1;
+        self.truncate_to(n + 1);
     }
 
     /// Checks a frame's final layout and reserves storage without changing live values.
@@ -175,23 +172,23 @@ impl<T: Copy + Default> StackLane<T> {
             return Err(Trap::ValueStackOverflow);
         };
         self.reserve(required)?;
-        if end > self.slots.len() {
-            self.slots.resize(end, T::default());
-        }
         Ok(end)
     }
 
     /// Zeroes a prepared frame's non-parameter locals and publishes its live height.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn initialize_locals(&mut self, end: usize) {
-        if end == self.top {
-            return;
+        if end != self.len() {
+            self.resize_locals(end);
         }
-        let Some(locals) = self.slots.get_mut(self.top..end) else {
+    }
+
+    #[inline(never)]
+    fn resize_locals(&mut self, end: usize) {
+        if end < self.len() || end > self.slots.capacity() {
             crate::invariant_violated();
-        };
-        locals.fill(T::default());
-        self.top = end;
+        }
+        self.slots.resize(end, T::default());
     }
 
     /// Selects one of two adjacent tuples of `count` live values.
@@ -200,34 +197,20 @@ impl<T: Copy + Default> StackLane<T> {
         let Some(needed) = count.checked_mul(2) else {
             crate::invariant_violated();
         };
-        if self.top < needed {
+        let top = self.len();
+        if top < needed {
             crate::invariant_violated();
         }
         if !condition {
-            self.slots.copy_within(self.top - count..self.top, self.top - needed);
+            self.slots.copy_within(top - count..top, top - needed);
         }
-        self.top -= count;
+        self.truncate_to(top - count);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn storage_is_not_the_live_height() {
-        let mut stack = StackLane::<u32>::new(StackConfig::fixed(4));
-        assert_eq!((stack.slots.len(), stack.slots.capacity()), (0, 4));
-        stack.prepare_locals(0, 0, 4).unwrap();
-        assert_eq!((stack.len(), stack.slots.len()), (0, 0));
-        stack.push(11);
-        stack.push(22);
-        assert_eq!(stack.pop(), 22);
-        assert_eq!(stack.as_slice(), [11]);
-        stack.clear();
-        assert_eq!((stack.len(), stack.slots.len()), (0, 2));
-        assert!(stack.as_slice().is_empty());
-    }
 
     #[test]
     fn small_dynamic_growth() {
@@ -252,14 +235,16 @@ mod tests {
         let allocation = stack.slots.as_ptr();
         let end = stack.prepare_locals(0, 1, 2).unwrap();
         assert_eq!(stack.slots.as_ptr(), allocation);
-        assert_eq!((stack.len(), stack.slots.len(), stack.slots.capacity()), (0, 1, 8));
+        assert!(stack.as_slice().is_empty());
         stack.initialize_locals(end);
         stack.push(11);
         assert_eq!(stack.as_slice(), [0, 11]);
         stack.clear();
-        stack.prepare_locals(0, 2, 3).unwrap();
-        assert_eq!(stack.slots.as_ptr(), allocation);
-        assert_eq!((stack.len(), stack.slots.len(), stack.slots.capacity()), (0, 2, 8));
+        assert!(stack.as_slice().is_empty());
+        assert_eq!((stack.slots.as_ptr(), stack.slots.capacity()), (allocation, 8));
+        let end = stack.prepare_locals(0, 2, 3).unwrap();
+        stack.initialize_locals(end);
+        assert_eq!(stack.as_slice(), [0, 0]);
         assert!(matches!(stack.prepare_locals(0, 9, 0), Err(Trap::ValueStackOverflow)));
     }
 

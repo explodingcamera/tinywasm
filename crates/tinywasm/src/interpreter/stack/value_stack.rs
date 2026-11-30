@@ -88,20 +88,35 @@ impl ValueStack {
     }
 
     /// Moves tail-call arguments into the target frame and zeros its non-parameter locals.
-    /// Reuse the reservation only when restarting the current function in the same frame.
     #[inline]
-    pub(crate) fn enter_tail_locals<const REUSE_RESERVATION: bool>(
+    pub(crate) fn enter_tail_locals(
         &mut self,
         base: StackBase,
         params: &ValueCounts,
         locals: &ValueCounts,
         max_stack: &ValueCounts,
     ) -> Result<StackBase, Trap> {
-        let end =
-            if REUSE_RESERVATION { base.with_locals(*locals) } else { self.prepare_locals(base, locals, max_stack)? };
+        let end = self.prepare_locals(base, locals, max_stack)?;
         self.truncate_keep_counts(base, *params);
         self.initialize_locals(end);
         Ok(base)
+    }
+
+    /// Restarts the current frame in its existing reservation.
+    #[inline]
+    pub(crate) fn restart_locals(
+        &mut self,
+        base: StackBase,
+        params: ValueCounts,
+        locals: ValueCounts,
+        arguments: ScalarValues,
+    ) {
+        self.stack_32.replace_params(base.s32 as usize, params.c32 as usize, arguments.acc32);
+        self.stack_64.replace_params(base.s64 as usize, params.c64 as usize, arguments.acc64);
+        self.stack_128.truncate_keep(base.s128 as usize, params.c128 as usize);
+        if locals != params {
+            self.initialize_locals(base.with_locals(locals));
+        }
     }
 
     #[inline(always)]
@@ -118,7 +133,7 @@ impl ValueStack {
         Ok(StackBase { s32: s32 as u32, s64: s64 as u32, s128: s128 as u32 })
     }
 
-    #[inline]
+    #[inline(always)]
     fn initialize_locals(&mut self, end: StackBase) {
         self.stack_32.initialize_locals(end.s32 as usize);
         self.stack_64.initialize_locals(end.s64 as usize);
@@ -201,7 +216,7 @@ mod tests {
             let params = ValueCounts { c32: 1, c64: 1, c128: 1 };
             let locals = ValueCounts { c32: 3, c64: 3, c128: 3 };
             let result = if tail {
-                stack.enter_tail_locals::<false>(StackBase::default(), &params, &locals, &params)
+                stack.enter_tail_locals(StackBase::default(), &params, &locals, &params)
             } else {
                 stack.enter_locals(&params, &locals, &params)
             };
@@ -223,7 +238,7 @@ mod tests {
         let base = StackBase { s32: 1, s64: 1, s128: 1 };
         let params = ValueCounts { c32: 1, c64: 1, c128: 1 };
         let locals = ValueCounts { c32: 3, c64: 3, c128: 3 };
-        stack.enter_tail_locals::<false>(base, &params, &locals, &params).unwrap();
+        stack.enter_tail_locals(base, &params, &locals, &params).unwrap();
         assert_eq!(stack.stack_32.as_slice(), [11, 33, 0, 0]);
         assert_eq!(stack.stack_64.as_slice(), [11, 33, 0, 0]);
         assert_eq!(

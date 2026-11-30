@@ -32,7 +32,7 @@ impl CallStack {
 
     #[inline(always)]
     pub(crate) fn pop_frame(&mut self, base: u32) -> Option<CallFrame> {
-        if self.len() == base { None } else { self.stack.pop() }
+        if self.stack.len() <= base as usize { None } else { self.stack.pop() }
     }
 
     /// Reserves a frame before value-stack preparation changes any live values.
@@ -72,7 +72,6 @@ pub(crate) struct CallFrame {
     pub(crate) instr_ptr: usize,
     pub(crate) func_addr: FuncAddr,
     pub(crate) locals_base: StackBase,
-    pub(crate) stack_offset: ValueCounts,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -86,7 +85,7 @@ pub(crate) struct StackBase {
 impl StackBase {
     /// Returns the operand base of an already reserved frame.
     #[inline]
-    pub(super) fn with_locals(self, locals: ValueCounts) -> Self {
+    pub(crate) fn with_locals(self, locals: ValueCounts) -> Self {
         Self {
             s32: self.s32 + u32::from(locals.c32),
             s64: self.s64 + u32::from(locals.c64),
@@ -96,13 +95,9 @@ impl StackBase {
 }
 
 impl CallFrame {
-    pub(crate) fn new(func_addr: FuncAddr, locals_base: StackBase, stack_offset: ValueCounts) -> Self {
-        Self { instr_ptr: 0, func_addr, locals_base, stack_offset }
-    }
-
-    #[inline]
-    pub(crate) fn stack_base(&self) -> StackBase {
-        self.locals_base.with_locals(self.stack_offset)
+    /// Starts a function at instruction zero with its locals already installed.
+    pub(crate) fn new(func_addr: FuncAddr, locals_base: StackBase) -> Self {
+        Self { instr_ptr: 0, func_addr, locals_base }
     }
 }
 
@@ -116,7 +111,7 @@ mod tests {
         let mut stack = CallStack::new(&Config::new().with_call_stack(StackConfig::dynamic(0, 1)));
         stack.stack.reserve(16);
         stack.reserve_frame().unwrap();
-        stack.push(CallFrame::new(0, StackBase::default(), ValueCounts::default()), 7);
+        stack.push(CallFrame::new(0, StackBase::default()), 7);
         assert!(matches!(stack.reserve_frame(), Err(Trap::CallStackOverflow)));
         assert_eq!(stack.len(), 1);
         assert_eq!(stack.stack[0].instr_ptr, 7);

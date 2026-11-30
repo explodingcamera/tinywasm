@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use interpreter::stack::{CallFrame, CallStack, ValueStack};
+use interpreter::stack::{CallFrame, CallStack, StackBase, ValueStack};
 use tinywasm_types::*;
 
 use super::num;
@@ -615,6 +615,11 @@ impl<'store> Executor<'store> {
         }
     }
 
+    #[inline(always)]
+    fn stack_base(&self) -> StackBase {
+        self.cf.locals_base.with_locals(self.func.locals)
+    }
+
     fn dispatch_exception(&mut self, exception: ValueRef, mut protected_ip: usize) -> Result<Option<ExecFlow>, Trap> {
         let object = self.state.gc.get(exception).ok_or(Trap::InvalidReference)?;
         let crate::store::GcObjectKind::Exception(tag_addr) = object.kind else {
@@ -626,8 +631,8 @@ impl<'store> Executor<'store> {
                     ExceptionCatch::Tag { landing_pad, base, with_ref, .. } => (landing_pad, base, with_ref, true),
                     ExceptionCatch::All { landing_pad, base, with_ref } => (landing_pad, base, with_ref, false),
                 };
-                let stack_base = self.cf.stack_base();
-                let target = interpreter::stack::StackBase {
+                let stack_base = self.stack_base();
+                let target = StackBase {
                     s32: stack_base.s32 + base.c32 as u32,
                     s64: stack_base.s64 + base.c64 as u32,
                     s128: stack_base.s128 + base.c128 as u32,
@@ -699,7 +704,7 @@ impl<'store> Executor<'store> {
         self.call_stack.reserve_frame()?;
         self.materialize_arguments(self.func.params, arguments);
         let locals_base = self.value_stack.enter_locals(&self.func.params, &self.func.locals, &self.func.max_stack)?;
-        let new = CallFrame::new(self.cf.func_addr, locals_base, self.func.locals);
+        let new = CallFrame::new(self.cf.func_addr, locals_base);
         self.call_stack.push(self.cf, return_instr_ptr);
         self.cf = new;
         Ok(())
@@ -707,12 +712,7 @@ impl<'store> Executor<'store> {
 
     fn exec_return_call_self(&mut self, arguments: ScalarValues) {
         self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
-        self.materialize_arguments(self.func.params, arguments);
-
-        // The current frame already reserved the same locals and operand space.
-        self.value_stack
-            .enter_tail_locals::<true>(self.cf.locals_base, &self.func.params, &self.func.locals, &self.func.max_stack)
-            .unwrap_invariant();
+        self.value_stack.restart_locals(self.cf.locals_base, self.func.params, self.func.locals, arguments);
         self.cf.instr_ptr = 0;
     }
 
@@ -790,14 +790,14 @@ impl<'store> Executor<'store> {
         let (params, locals, max_stack) = (func.params, func.locals, func.max_stack);
         self.materialize_arguments(params, arguments);
         let locals_base = if TAIL {
-            self.value_stack.enter_tail_locals::<false>(self.cf.locals_base, &params, &locals, &max_stack)?
+            self.value_stack.enter_tail_locals(self.cf.locals_base, &params, &locals, &max_stack)?
         } else {
             self.call_stack.reserve_frame()?;
             let locals_base = self.value_stack.enter_locals(&params, &locals, &max_stack)?;
             self.call_stack.push(self.cf, return_instr_ptr);
             locals_base
         };
-        let frame = CallFrame::new(func_addr, locals_base, locals);
+        let frame = CallFrame::new(func_addr, locals_base);
         if LOCAL {
             self.cf = frame;
             self.func = func;
@@ -859,16 +859,19 @@ impl<'store> Executor<'store> {
         ExecFlow::Jump(instr_ptr)
     }
 
+    #[inline]
     fn exec_return_void(&mut self) -> ExecFlow {
         self.value_stack.truncate_to_base(self.cf.locals_base);
         self.finish_return(0, 0, 0)
     }
 
+    #[inline]
     fn exec_return_32(&mut self, value: u32) -> ExecFlow {
         self.value_stack.truncate_to_base(self.cf.locals_base);
         self.finish_return(1, value, 0)
     }
 
+    #[inline]
     fn exec_return_64(&mut self, value: u64) -> ExecFlow {
         self.value_stack.truncate_to_base(self.cf.locals_base);
         self.finish_return(2, 0, value)

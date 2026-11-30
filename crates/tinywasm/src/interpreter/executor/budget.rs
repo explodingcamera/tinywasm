@@ -122,7 +122,7 @@ mod tests {
         let wasm = store.code.funcs.wasm(addr);
         let (params, locals, max_stack) = (wasm.func.params, wasm.func.locals, wasm.func.max_stack);
         let base = store.value_stack.enter_locals(&params, &locals, &max_stack).unwrap();
-        (store, CallFrame::new(addr, base, locals))
+        (store, CallFrame::new(addr, base))
     }
 
     #[test]

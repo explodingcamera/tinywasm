@@ -153,7 +153,7 @@ impl Function {
                 .value_stack
                 .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)
                 .inspect_err(|_| store.value_stack.truncate_to_base(value_stack_base))?;
-            let callframe = CallFrame::new(self.addr(), locals_base, wasm_locals);
+            let callframe = CallFrame::new(self.addr(), locals_base);
             InterpreterRuntime::exec(store, callframe, call_stack_base).inspect_err(|_| {
                 store.call_stack.truncate_to(call_stack_base);
                 store.value_stack.truncate_to_base(value_stack_base);
@@ -217,7 +217,7 @@ impl Function {
             .value_stack
             .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)
             .inspect_err(|_| store.value_stack.truncate_to_base(value_stack_base))?;
-        let callframe = CallFrame::new(self.addr(), locals_base, wasm_locals);
+        let callframe = CallFrame::new(self.addr(), locals_base);
         InterpreterRuntime::exec(store, callframe, call_stack_base).inspect_err(|_| {
             store.call_stack.truncate_to(call_stack_base);
             store.value_stack.truncate_to_base(value_stack_base);

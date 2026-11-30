@@ -84,7 +84,7 @@ impl Function {
                 store.value_stack.clear();
                 store.push_wasm_values(params)?;
                 let locals_base = store.value_stack.enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)?;
-                let callframe = CallFrame::new(self.addr(), locals_base, wasm_locals);
+                let callframe = CallFrame::new(self.addr(), locals_base);
 
                 Ok(ExecState::Running { callframe, root_func_addr: self.addr() })
             })();
@@ -215,7 +215,7 @@ impl<P: IntoWasmValues, R: FromWasmValues> FunctionTyped<P, R> {
                 .value_stack
                 .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)
                 .inspect_err(|_| store.value_stack.clear())?;
-            let callframe = CallFrame::new(self.func.addr(), locals_base, wasm_locals);
+            let callframe = CallFrame::new(self.func.addr(), locals_base);
             ExecState::Running { callframe, root_func_addr: self.func.addr() }
         };
         let execution = ExecutionInner { store, state };
