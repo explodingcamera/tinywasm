@@ -521,9 +521,9 @@ checksum = "2f0fb0570afe1fed943c5c3d4102d5358592d8625fda6a0007fdbe65a92fba96"
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -652,9 +652,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "owo-colors"
-version = "4.4.1"
+version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83aa311bb2fea0015723819d8bb5a009ed8587a124a6e05e5d2a7462b23f7edc"
+checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 
 [[package]]
 name = "page_size"
@@ -684,9 +684,9 @@ dependencies = [
 
 [[package]]
 name = "postcard"
-version = "2.0.0-rc.1"
+version = "2.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979b68c80dc13c85315b6acf1b7514e73ac57ac262644279dda54c79fc9d6d9b"
+checksum = "95e57b0923300c8f909af99dd787444e7f5a3f196a9bd5e0cd2e90f6b139a13b"
 dependencies = [
  "postcard-core",
  "serde_core",
@@ -694,9 +694,9 @@ dependencies = [
 
 [[package]]
 name = "postcard-core"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac14f2594390b9b112fe29914b1094f4cb1c81bcbe25a3a8bea2841908f39a99"
+checksum = "a3a95764abcf6a423c4f198ff7b54d1a8903f6a97292699a45143d34f54bfb8d"
 
 [[package]]
 name = "predicates"
@@ -1088,9 +1088,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-testsuite"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08f9942e7d0485c8b0624678f2054aa2bf8286d92f7b2753342e874a6a6e0dbb"
+checksum = "5a85cef099e0a9dbec0bc2a87ec6d3b13fb3bd3dd0e0c639ff00580f212b8f8a"
 dependencies = [
  "include_dir",
  "wast",

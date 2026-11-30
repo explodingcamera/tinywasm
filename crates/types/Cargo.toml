@@ -27,7 +27,7 @@ portable-atomic = ["dep:portable-atomic-util"]
 
 [dependencies]
 portable-atomic-util = { version = "0.2.8", default-features = false, features = ["alloc"], optional = true }
-postcard = { version = "2.0.0-rc.1", default-features = false, features = ["alloc"], optional = true }
+postcard = { version = "2.0.0-rc.2", default-features = false, features = ["alloc"], optional = true }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
 
 [lints]

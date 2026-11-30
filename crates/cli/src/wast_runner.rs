@@ -15,9 +15,15 @@ use wast::core::{AbstractHeapType, NanPattern};
 
 const TEST_FUEL_SLICE: u32 = 64 * 1024;
 const TEST_MAX_SUSPENSIONS: u32 = 1000;
-// Older suites classify encodings that wasmparser accepts with the latest feature set as malformed.
-const ACCEPTED_MALFORMED_MESSAGES: &[&str] =
-    &["integer representation too long", "zero byte expected", "zero flag expected"];
+const ACCEPTED_MALFORMED_MESSAGES: &[&str] = &[
+    // Older suites reject encodings that wasmparser accepts with the latest feature set.
+    "integer representation too long",
+    "zero byte expected",
+    "zero flag expected",
+    // The WAT encoder still accepts these forms rejected by the latest suite.
+    "import after tag",
+    "illegal escape",
+];
 const ACCEPTED_INVALID_MESSAGES: &[&str] = &["multiple memories", "multiple tables"];
 
 macro_rules! float_value {
