@@ -180,23 +180,3 @@ fn resource_limiter_can_trap_table_growth() -> TestResult {
     assert!(matches!(table.grow(&mut store, 1, RefValue::Null.into()), Err(tinywasm::Error::Trap(Trap::Unreachable))));
     Ok(())
 }
-
-#[test]
-fn resource_limiter_allows_guest_memory_grow_by_default() -> TestResult {
-    let wasm = wat::parse_str(
-        r#"
-        (module
-          (memory 1)
-          (func (export "grow") (result i32)
-            i32.const 1
-            memory.grow))
-        "#,
-    )?;
-    let module = tinywasm::parse_bytes(&wasm)?;
-    let mut store = Store::default();
-    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
-
-    let grow = instance.func::<(), i32>(&store, "grow")?;
-    assert_eq!(grow.call(&mut store, ())?, 1);
-    Ok(())
-}

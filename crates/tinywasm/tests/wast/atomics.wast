@@ -81,3 +81,19 @@
 (assert_invalid
   (module (memory 1) (func (drop (i32.atomic.load align=1 (i32.const 0)))))
   "invalid atomic alignment")
+
+;; Shared waits check the value before blocking and validate alignment and bounds.
+(module
+  (memory 1 1 shared)
+  (func (export "wait") (param i32 i64 i64) (result i32)
+    (memory.atomic.wait64 (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "notify") (param i32 i32) (result i32)
+    (memory.atomic.notify (local.get 0) (local.get 1))))
+
+(assert_return (invoke "wait" (i32.const 0) (i64.const 1) (i64.const -1)) (i32.const 1))
+(assert_return (invoke "wait" (i32.const 0) (i64.const 0) (i64.const 0)) (i32.const 2))
+(assert_return (invoke "wait" (i32.const 0) (i64.const 0) (i64.const 1000000)) (i32.const 2))
+(assert_trap (invoke "wait" (i32.const 1) (i64.const 0) (i64.const 0)) "unaligned atomic")
+(assert_trap (invoke "wait" (i32.const 65536) (i64.const 0) (i64.const 0)) "out of bounds memory access")
+(assert_return (invoke "notify" (i32.const 0) (i32.const 1)) (i32.const 0))
+(assert_trap (invoke "notify" (i32.const 65536) (i32.const 1)) "out of bounds memory access")

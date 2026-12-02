@@ -32,8 +32,11 @@ const ACCEPTED_MALFORMED_MESSAGES: &[&str] = &[
 ];
 const ACCEPTED_INVALID_MESSAGES: &[&str] = &["multiple memories", "multiple tables"];
 
+struct Counter(i32);
+
 #[derive(Default)]
 struct ModuleRegistry {
+    host_imports: Imports,
     definitions: HashMap<String, Module>,
     instances: HashMap<String, ModuleInstance>,
     registered: HashMap<String, ModuleInstance>,
@@ -76,10 +79,41 @@ impl ModuleRegistry {
             None => self.last_instance.as_ref(),
         }
     }
+
+    fn imports(&self) -> Result<Imports> {
+        let mut imports = self.host_imports.clone();
+        for (name, module) in &self.registered {
+            imports.link_module(name, module.clone())?;
+        }
+        Ok(imports)
+    }
 }
 
 impl WastRunner {
-    fn imports(store: &mut Store, modules: &HashMap<String, ModuleInstance>) -> Result<Imports> {
+    fn add_tinywasm_imports(store: &mut Store, imports: &mut Imports) -> Result<()> {
+        let bump = HostFunction::from(|_, value: i32| Ok(value.wrapping_add(1)));
+        let reorder = HostFunction::from(|_, (first32, first64, last32, last64): (i32, i64, i32, i64)| {
+            Ok((last64, last32, first64, first32))
+        });
+        let add_to_counter = HostFunction::from(|mut context, value: i32| {
+            let counter = context.state_mut::<Counter>().expect("counter state");
+            counter.0 = counter.0.wrapping_add(value);
+            Ok(counter.0)
+        });
+        let init = HostFunction::from(|_, ()| Ok(())).instantiate(store)?.as_func_ref(store)?;
+        let table = Table::try_new(store, TableType::new(RefType::FUNCREF, 3, None), init.into())?;
+        let memory = Memory::try_new(store, MemoryType::default())?;
+
+        imports
+            .define("tinywasm", "bump", bump)
+            .define("tinywasm", "reorder", reorder)
+            .define("tinywasm", "add_to_counter", add_to_counter)
+            .define("tinywasm", "table", table)
+            .define("tinywasm", "memory_unbounded", memory);
+        Ok(())
+    }
+
+    fn spectest_imports(store: &mut Store) -> Result<Imports> {
         let mut imports = Imports::new();
 
         let table = Table::try_new(store, TableType::new(RefType::FUNCREF, 10, Some(20)), RefValue::Null.into())?;
@@ -122,15 +156,11 @@ impl WastRunner {
                 HostFunction::from(|_ctx: tinywasm::FuncContext, _args: (f64, f64)| Ok(())),
             );
 
-        for (name, module) in modules {
-            imports.link_module(name, module.clone())?;
-        }
-
         Ok(imports)
     }
 
     fn instantiate_module(store: &mut Store, registry: &ModuleRegistry, module: &Module) -> Result<ModuleInstance> {
-        let imports = Self::imports(store, &registry.registered)?;
+        let imports = registry.imports()?;
         Ok(ModuleInstance::instantiate(store, module, Some(&imports))?)
     }
 
@@ -146,7 +176,7 @@ impl WastRunner {
                 wast::WastExecute::Wat(mut wat) => {
                     let module = tinywasm::parse_bytes(&wat.encode().expect("failed to encode module"))
                         .expect("failed to parse module");
-                    let imports = Self::imports(store, &registry.registered).unwrap();
+                    let imports = registry.imports().unwrap();
                     ModuleInstance::instantiate(store, &module, Some(&imports))?;
                     return Ok(());
                 }
@@ -172,14 +202,16 @@ impl WastRunner {
                 .get(),
             (None, None) => TEST_FUEL_SLICE,
         };
-        let test_group = self.test_group(&file.name, &file.parent);
         let mut lexer = wast::lexer::Lexer::new(wast_raw);
         lexer.allow_confusing_unicode(true);
         let buffer = wast::parser::ParseBuffer::new_with_lexer(lexer).map_err(CliError::ParseScript)?;
         let directives = wast::parser::parse::<wast::Wast<'_>>(&buffer).map_err(CliError::ParseScript)?.directives;
 
-        let mut store = Store::default();
-        let mut module_registry = ModuleRegistry::default();
+        let mut store = Store::default().with_state(Counter(40));
+        let mut host_imports = Self::spectest_imports(&mut store)?;
+        Self::add_tinywasm_imports(&mut store, &mut host_imports)?;
+        let mut module_registry = ModuleRegistry { host_imports, ..ModuleRegistry::default() };
+        let test_group = self.test_group(&file.name, &file.parent);
         let mut call_results = Vec::new();
 
         println!("running {} tests for group: {}", directives.len(), file.name);
@@ -342,7 +374,7 @@ impl WastRunner {
                     let res = catch_unwind_silent(|| {
                         let module = tinywasm::parse_bytes(&module.encode().expect("failed to encode module"))
                             .expect("failed to parse module");
-                        let imports = Self::imports(&mut store, &module_registry.registered).unwrap();
+                        let imports = module_registry.imports().unwrap();
                         ModuleInstance::instantiate(&mut store, &module, Some(&imports))
                     });
                     let result = match res {

@@ -78,18 +78,6 @@ fn concurrent_growth_publishes_page_count() -> TestResult {
 }
 
 #[test]
-fn shared_import_type_must_match() -> TestResult {
-    let wasm = wat::parse_str("(module (import \"host\" \"memory\" (memory 1 2 shared)))")?;
-    let module = tinywasm::parse_bytes(&wasm)?;
-    let mut store = Store::default();
-    let ordinary = tinywasm::Memory::try_new(&mut store, MemoryType::new(MemoryArch::I32, 1, Some(2), None))?;
-    let mut imports = Imports::new();
-    imports.define("host", "memory", ordinary);
-    assert!(ModuleInstance::instantiate(&mut store, &module, Some(&imports)).is_err());
-    Ok(())
-}
-
-#[test]
 fn shared_memory_requires_declared_maximum_even_when_unused() {
     let ty = MemoryType::new(MemoryArch::I32, 1, None, None).with_shared(true);
     let module = tinywasm::Module::from(ModuleInner {
@@ -199,30 +187,6 @@ fn wait_notify_across_stores() -> TestResult {
         assert_eq!(notify.call(&mut store, (8, 1))?, 0);
         Ok(())
     })
-}
-
-#[test]
-fn wait_checks_values_timeouts_and_addresses() -> TestResult {
-    let module = tinywasm::parse_bytes(&wat::parse_str(
-        r#"(module
-            (memory 1 1 shared)
-            (func (export "wait") (param i32 i64 i64) (result i32)
-                local.get 0 local.get 1 local.get 2 memory.atomic.wait64)
-            (func (export "notify") (param i32 i32) (result i32)
-                local.get 0 local.get 1 memory.atomic.notify))"#,
-    )?)?;
-    let mut store = Store::default();
-    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
-    let wait = instance.func::<(i32, i64, i64), i32>(&store, "wait")?;
-    assert_eq!(wait.call(&mut store, (0, 1, -1))?, 1);
-    assert_eq!(wait.call(&mut store, (0, 0, 0))?, 2);
-    assert_eq!(wait.call(&mut store, (0, 0, 1_000_000))?, 2);
-    assert!(wait.call(&mut store, (1, 0, 0)).is_err());
-    assert!(wait.call(&mut store, (65536, 0, 0)).is_err());
-    let notify = instance.func::<(i32, i32), i32>(&store, "notify")?;
-    assert_eq!(notify.call(&mut store, (0, 1))?, 0);
-    assert!(notify.call(&mut store, (65536, 1)).is_err());
-    Ok(())
 }
 
 #[test]

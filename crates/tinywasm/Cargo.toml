@@ -78,64 +78,7 @@ path = "src/lib.rs"
 
 [[test]]
 harness = false
-name = "test-wasm-1"
-
-[[test]]
-harness = false
-name = "test-wasm-3"
-
-[[test]]
-harness = false
-name = "test-wasm-2"
-
-[[test]]
-harness = false
-name = "test-wasm-latest"
-
-[[test]]
-harness = false
-name = "test-wasm-multi-memory"
-
-[[test]]
-harness = false
-name = "test-wasm-threads"
-
-[[test]]
-harness = false
-name = "test-wast"
-test = false
-
-[[test]]
-harness = false
-name = "test-wasm-custom-page-sizes"
-
-[[test]]
-harness = false
-name = "test-wasm-custom"
-
-[[test]]
-harness = false
-name = "test-wasm-exceptions"
-
-[[test]]
-harness = false
-name = "test-wasm-gc"
-
-[[test]]
-harness = false
-name = "test-wasm-memory64"
-
-[[test]]
-harness = false
-name = "test-wasm-relaxed-simd"
-
-[[test]]
-harness = false
-name = "test-wasm-simd"
-
-[[test]]
-harness = false
-name = "test-wasm-wide-arithmetic"
+name = "wast"
 
 [dependencies]
 log = { workspace = true, optional = true }

@@ -13,6 +13,9 @@ pub enum CliError {
         path: String,
         source: io::Error,
     },
+    OutputExists {
+        path: String,
+    },
     ReadArchive {
         path: String,
         source: TwasmError,
@@ -48,6 +51,7 @@ impl fmt::Display for CliError {
             Self::ReadInput { path, .. } => write!(f, "failed to read input `{path}`"),
             Self::WriteOutput { path, .. } if path == "-" => f.write_str("failed to write to stdout"),
             Self::WriteOutput { path, .. } => write!(f, "failed to write output file `{path}`"),
+            Self::OutputExists { path } => write!(f, "output file already exists: {path}; pass --force to overwrite"),
             Self::ReadArchive { path, .. } => write!(f, "failed to read twasm input `{path}`"),
             Self::WriteArchive(_) => f.write_str("failed to serialize twasm archive"),
             Self::ParseWasm { path, .. } => write!(f, "failed to parse Wasm input `{path}`"),
@@ -91,7 +95,7 @@ impl Error for CliError {
             Self::ParseScript(source) => source.source(),
             Self::Runtime(source) => source.source(),
             Self::Io(source) => source.source(),
-            Self::Message(_) => None,
+            Self::OutputExists { .. } | Self::Message(_) => None,
         }
     }
 }

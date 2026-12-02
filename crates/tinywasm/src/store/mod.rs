@@ -844,3 +844,21 @@ impl Drop for Execution<'_> {
         self.store.execution_active = false;
     }
 }
+
+#[cfg(all(test, feature = "state"))]
+mod tests {
+    use super::Store;
+
+    #[test]
+    fn stores_state_by_type() {
+        struct Counter(i32);
+        struct Label(&'static str);
+
+        let mut store = Store::default().with_state(Counter(1)).with_state(Label("first")).with_state(Counter(2));
+        assert_eq!(store.state::<Counter>().unwrap().0, 2);
+        assert_eq!(store.state::<Label>().unwrap().0, "first");
+
+        store.state_mut::<Counter>().unwrap().0 = 3;
+        assert_eq!(store.state::<Counter>().unwrap().0, 3);
+    }
+}

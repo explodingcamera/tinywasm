@@ -57,7 +57,7 @@ impl CompileCommand {
         {
             Ok(file) => file,
             Err(error) if !self.force && error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(format!("output file already exists: {output}; pass --force to overwrite").into());
+                return Err(CliError::OutputExists { path: output });
             }
             Err(source) => return Err(CliError::WriteOutput { path: output, source }),
         };

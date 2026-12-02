@@ -708,3 +708,48 @@ impl ModuleInstance {
         }
     }
 }
+
+#[cfg(all(test, feature = "parser"))]
+mod tests {
+    use super::{ModuleInstance, Result, Store};
+
+    #[test]
+    fn typed_lookup_requires_matching_signature() -> Result<()> {
+        let wasm = wat::parse_str(
+            r#"(module
+                (func (export "add") (param i32 i32) (result i32)
+                    (i32.add (local.get 0) (local.get 1)))
+                (func (export "pair") (result i32 i32)
+                    (i32.const 1) (i32.const 2)))"#,
+        )
+        .expect("valid WAT");
+        let module = crate::parse_bytes(&wasm)?;
+        let mut store = Store::default();
+        let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+
+        assert!(instance.func::<(i32, i32), i32>(&store, "add").is_ok());
+        assert!(instance.func::<i32, i32>(&store, "add").is_err());
+        assert!(instance.func::<(i32, i32), ()>(&store, "add").is_err());
+        assert!(instance.func::<(), (i32, i32)>(&store, "pair").is_ok());
+        assert!(instance.func::<(), i32>(&store, "pair").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exported_wasi_start_is_not_run_during_instantiation() -> Result<()> {
+        let wasm = wat::parse_str(
+            r#"(module
+                (table 1 funcref)
+                (func $_start (export "_start") unreachable)
+                (elem (i32.const 0) func $_start))"#,
+        )
+        .expect("valid WAT");
+        let module = crate::parse_bytes(&wasm)?;
+        let mut store = Store::default();
+        let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+
+        assert!(instance.start_func(&store)?.is_none());
+        assert!(instance.func::<(), ()>(&store, "_start")?.call(&mut store, ()).is_err());
+        Ok(())
+    }
+}

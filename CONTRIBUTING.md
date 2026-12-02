@@ -14,39 +14,6 @@ You may use AI tools to help develop a contribution, but:
 - Understand and review all code that you submit. You are responsible for its behavior and quality.
 - Keep the change focused on the issue. Do not include unrelated generated changes or refactors.
 
-## Development
-
-Common commands:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace
-cargo test --workspace
-cargo run --example basic
-cargo bench-suite
-```
-
-WebAssembly test commands:
-
-```bash
-cargo test-wasm-1
-cargo test-wasm-2
-cargo test-wasm-3
-cargo test-wasm-custom
-cargo test-wast crates/tinywasm/tests/wasm-custom/tables.wast
-```
-
-Set `RUST_LOG=debug` when running `cargo test-wast` to see executor debug logs.
-
-You can use [samply](https://github.com/mstange/samply/) for profiling:
-
-```bash
-cargo install --locked samply
-samply record -- cargo bench-suite execute/nested_tinywasm
-```
-
-Keep changes focused and external dependencies to a minimum. Update public documentation, the README, and the unreleased changelog when applicable.
-
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) when practical. Pull requests are squash-merged, so the pull request title is more important than individual commit messages.
