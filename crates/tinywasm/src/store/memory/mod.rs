@@ -28,6 +28,12 @@ pub(crate) trait MemValue<const N: usize>: Copy + Default {
     fn store_at(self, mem: &mut MemoryStorage, addr: usize) -> Result<(), Trap> {
         mem.write_fixed::<N>(addr, &self.to_mem_bytes())
     }
+
+    #[inline(always)]
+    fn store_at_offset(self, mem: &mut MemoryStorage, base: usize, offset: u64) -> Result<(), Trap> {
+        let address = cold_err!(mem.effective_addr::<N>(base, offset))?;
+        cold_err!(self.store_at(mem, address))
+    }
 }
 
 macro_rules! impl_mem_traits {

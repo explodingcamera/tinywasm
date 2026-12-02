@@ -973,7 +973,7 @@ impl<'store> Executor<'store> {
     ) -> ExecResult<()> {
         let value = T::local_get(&self.value_stack, &self.cf, u16::from(value));
         let base = Value32::local_get(&self.value_stack, &self.cf, u16::from(address));
-        self.store_memory(self.mem0, base as usize, u64::from(offset), value)
+        self.state.store_memory(self.mem0, base as usize, u64::from(offset), value)
     }
 
     /// Loads from two local addresses, wrapping their sum at the memory's address width.
@@ -1013,7 +1013,6 @@ impl<'store> Executor<'store> {
         self.load_memory(self.mem0, address as usize, u64::from(offset))
     }
 
-    // Load/store helpers take a store address and a base byte offset.
     #[inline(always)]
     fn load_memory<T: MemValue<N>, const N: usize>(
         &mut self,
@@ -1024,20 +1023,6 @@ impl<'store> Executor<'store> {
         self.state.with_memory(memory, move |mem, _| {
             let address = cold_err!(mem.effective_addr::<N>(base, offset))?;
             cold_err!(T::load_at(mem, address))
-        })
-    }
-
-    #[inline(always)]
-    fn store_memory<T: MemValue<N>, const N: usize>(
-        &mut self,
-        memory: MemAddr,
-        base: usize,
-        offset: u64,
-        value: T,
-    ) -> ExecResult<()> {
-        self.state.with_memory(memory, move |mem, _| {
-            let address = cold_err!(mem.effective_addr::<N>(base, offset))?;
-            cold_err!(value.store_at(mem, address))
         })
     }
 
@@ -1137,7 +1122,7 @@ impl<'store> Executor<'store> {
         let memarg = self.operand64(index);
         let mem_addr = self.mem_addr(MemAddr::from(memarg.memory()));
         let base = self.local_memory_base(memarg.address64(), addr_local)?;
-        self.store_memory(mem_addr, base, u64::from(memarg.offset()), value)
+        self.state.store_memory(mem_addr, base, u64::from(memarg.offset()), value)
     }
 
     #[inline(always)]
@@ -1670,7 +1655,7 @@ impl<'store> Executor<'store> {
         let base = cold_err!(usize::try_from(base).map_err(|_| Trap::MemoryOutOfBounds))?;
         let memory = self.operand128(arg.memory_arg_idx);
         let memory_addr = self.mem_addr(memory.memory());
-        self.store_memory(memory_addr, base, memory.offset(), value)
+        self.state.store_memory(memory_addr, base, memory.offset(), value)
     }
 
     #[inline(always)]

@@ -56,8 +56,6 @@ impl State {
     }
 
     /// Accesses memory bytes. Shared memories take the lock in an out-of-line call.
-    ///
-    /// Use `move` in hot callers to avoid spilling closure captures.
     #[inline(always)]
     pub(crate) fn with_memory<R>(
         &mut self,
@@ -79,6 +77,37 @@ impl State {
         let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
         let kind = guard.kind;
         body(&mut guard.inner, kind)
+    }
+
+    /// Stores a fixed-width value at a guest base plus offset.
+    #[inline(always)]
+    pub(crate) fn store_memory<T: MemValue<N>, const N: usize>(
+        &mut self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+        value: T,
+    ) -> Result<(), Trap> {
+        // Pass the cold path's arguments separately so ordinary stores need no closure on the stack.
+        #[cfg(feature = "std")]
+        if addr & SHARED_MEM_BIT != 0 {
+            return self.store_shared_memory(addr, base, offset, value);
+        }
+        value.store_at_offset(&mut self.get_mem_mut(addr).inner, base, offset)
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    fn store_shared_memory<T: MemValue<N>, const N: usize>(
+        &self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+        value: T,
+    ) -> Result<(), Trap> {
+        let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
+        value.store_at_offset(&mut guard.inner, base, offset)
     }
 
     /// Accesses memory for an atomic instruction with the shared lock inlined.

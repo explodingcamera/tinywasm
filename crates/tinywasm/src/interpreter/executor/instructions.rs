@@ -943,11 +943,11 @@ macro_rules! instruction_handlers {
             // Specialized memory instructions
             I32StoreMem0(offset) => {
                 let base = Value32::stack_pop(&mut executor.value_stack);
-                executor.store_memory::<_, 4>(executor.mem0, base as usize, u64::from(*offset), *acc32)?;
+                executor.state.store_memory::<_, 4>(executor.mem0, base as usize, u64::from(*offset), *acc32)?;
                 *acc32 = 0;
             },
             I64StoreMem0(offset) => {
-                executor.store_memory::<_, 8>(executor.mem0, *acc32 as usize, u64::from(*offset), *acc64)?;
+                executor.state.store_memory::<_, 8>(executor.mem0, *acc32 as usize, u64::from(*offset), *acc64)?;
                 *acc32 = 0;
                 *acc64 = 0;
             },
