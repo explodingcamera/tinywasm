@@ -1,7 +1,6 @@
-use crate::UnwrapExt;
+use crate::{Result, Trap, UnwrapExt};
 use alloc::vec::Vec;
 use core::ops::Range;
-use tinywasm_types::MemoryArch;
 
 use super::memory_oob;
 
@@ -29,7 +28,7 @@ impl VecMemory {
     }
 
     /// Tries to create a new memory with `len` zero-initialized bytes.
-    pub(crate) fn try_new(_arch: MemoryArch, len: usize, _max_len: usize) -> Result<Self, crate::Trap> {
+    pub(crate) fn try_new(len: usize) -> Result<Self, Trap> {
         let mut data = Vec::new();
         cold_err!(data.try_reserve(len)).map_err(|_| crate::Trap::OutOfMemory)?;
         data.resize(len, 0);
@@ -57,6 +56,11 @@ impl VecMemory {
         (end <= self.0.len()).then_some(addr..end)
     }
 
+    #[inline(always)]
+    fn range(&self, addr: usize, len: usize) -> Result<Range<usize>, Trap> {
+        self.checked_range(addr, len).ok_or_else(|| memory_oob(addr, len, self.len()))
+    }
+
     /// Grows the backing allocation to `new_len`. Only called after the Wasm limits and any user
     /// limiter have accepted the grow.
     #[inline(always)]
@@ -70,14 +74,14 @@ impl VecMemory {
     /// Borrows exactly `N` bytes after checking the guest range.
     #[inline(always)]
     pub(crate) fn read_fixed<const N: usize>(&self, addr: usize) -> Result<&[u8; N], crate::Trap> {
-        let range = self.checked_range(addr, N).ok_or_else(|| memory_oob(addr, N, self.len()))?;
+        let range = self.range(addr, N)?;
         Ok(self.0[range].first_chunk().unwrap_invariant())
     }
 
     /// Borrows exactly `N` writable bytes after checking the guest range once.
     #[inline(always)]
     pub(crate) fn read_fixed_mut<const N: usize>(&mut self, addr: usize) -> Result<&mut [u8; N], crate::Trap> {
-        let range = self.checked_range(addr, N).ok_or_else(|| memory_oob(addr, N, self.len()))?;
+        let range = self.range(addr, N)?;
         Ok(self.0[range].first_chunk_mut().unwrap_invariant())
     }
 
@@ -110,44 +114,42 @@ impl VecMemory {
         write_len
     }
 
-    /// Reads exactly `dst.len()` bytes starting at `addr`, returning `None` for an invalid range.
+    /// Reads exactly `dst.len()` bytes starting at `addr`.
     #[inline(always)]
-    pub(crate) fn read_exact(&self, addr: usize, dst: &mut [u8]) -> Option<()> {
-        dst.copy_from_slice(&self.0[self.checked_range(addr, dst.len())?]);
-        Some(())
+    pub(crate) fn read_exact(&self, addr: usize, dst: &mut [u8]) -> Result<(), Trap> {
+        dst.copy_from_slice(&self.0[self.range(addr, dst.len())?]);
+        Ok(())
     }
 
-    /// Reads `len` bytes starting at `addr` into a newly allocated buffer, returning `None` for an
-    /// invalid range.
+    /// Reads `len` bytes starting at `addr` into a newly allocated buffer.
     #[inline(always)]
-    pub(crate) fn read_vec(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
-        Some(self.0[self.checked_range(addr, len)?].to_vec())
+    pub(crate) fn read_vec(&self, addr: usize, len: usize) -> Result<Vec<u8>, Trap> {
+        Ok(self.0[self.range(addr, len)?].to_vec())
     }
 
-    /// Writes all of `src` at `addr`, returning `None` for an invalid range.
+    /// Writes all of `src` at `addr`.
     #[inline(always)]
-    pub(crate) fn write_all(&mut self, addr: usize, src: &[u8]) -> Option<()> {
-        let range = self.checked_range(addr, src.len())?;
+    pub(crate) fn write_all(&mut self, addr: usize, src: &[u8]) -> Result<(), Trap> {
+        let range = self.range(addr, src.len())?;
         self.0[range].copy_from_slice(src);
-        Some(())
+        Ok(())
     }
 
-    /// Fills the range `[addr, addr + len)` with `val`, returning `None` for an invalid range.
+    /// Fills the range `[addr, addr + len)` with `val`.
     #[inline(always)]
-    pub(crate) fn fill(&mut self, addr: usize, len: usize, val: u8) -> Option<()> {
-        let range = self.checked_range(addr, len)?;
+    pub(crate) fn fill(&mut self, addr: usize, len: usize, val: u8) -> Result<(), Trap> {
+        let range = self.range(addr, len)?;
         self.0[range].fill(val);
-        Some(())
+        Ok(())
     }
 
-    /// Copies `len` bytes from `src` to `dst` within the memory, returning `None` for an invalid
-    /// range.
+    /// Copies `len` bytes from `src` to `dst` within the memory.
     #[inline(always)]
-    pub(crate) fn copy_within(&mut self, dst: usize, src: usize, len: usize) -> Option<()> {
-        let src = self.checked_range(src, len)?;
-        self.checked_range(dst, len)?;
+    pub(crate) fn copy_within(&mut self, dst: usize, src: usize, len: usize) -> Result<(), Trap> {
+        let src = self.range(src, len)?;
+        self.range(dst, len)?;
         self.0.copy_within(src, dst);
-        Some(())
+        Ok(())
     }
 
     /// Copies from another memory, checking both ranges before mutation and reporting source errors first.
@@ -159,9 +161,8 @@ impl VecMemory {
         src: usize,
         len: usize,
     ) -> Result<(), crate::Trap> {
-        let src_range =
-            cold_err!(src_memory.checked_range(src, len).ok_or_else(|| memory_oob(src, len, src_memory.len())))?;
-        let dst_range = cold_err!(self.checked_range(dst, len).ok_or_else(|| memory_oob(dst, len, self.len())))?;
+        let src_range = cold_err!(src_memory.range(src, len))?;
+        let dst_range = cold_err!(self.range(dst, len))?;
         self.0[dst_range].copy_from_slice(&src_memory.0[src_range]);
         Ok(())
     }

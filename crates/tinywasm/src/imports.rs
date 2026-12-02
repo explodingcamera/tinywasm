@@ -282,10 +282,10 @@ impl ResolvedImports {
 
         let mut imports = ResolvedImports {
             globals: Vec::with_capacity(global_count + module.globals.len()),
-            tables: Vec::with_capacity(table_count + module.tables.len()),
+            tables: Vec::with_capacity(table_count),
             memories: Vec::with_capacity(mem_count + module.memory_types.len()),
-            funcs: Vec::with_capacity(func_count + module.funcs.len()),
-            tags: Vec::with_capacity(tag_count + module.tags.len()),
+            funcs: Vec::with_capacity(func_count),
+            tags: Vec::with_capacity(tag_count),
         };
 
         for (import, defined) in module.imports.iter().zip(externs) {
@@ -303,15 +303,7 @@ impl ResolvedImports {
                     ExternVal::Memory(memory.0.addr)
                 }
                 #[cfg(feature = "std")]
-                Extern::MemoryShared(memory) => {
-                    let index = MemAddr::try_from(store.state.shared_memories.len())
-                        .map_err(|_| crate::Error::UnsupportedFeature("too many shared memories"))?;
-                    if index >= crate::store::SHARED_MEM_BIT - 1 {
-                        return Err(crate::Error::UnsupportedFeature("too many shared memories"));
-                    }
-                    store.state.shared_memories.push(memory.clone());
-                    ExternVal::Memory(index | crate::store::SHARED_MEM_BIT)
-                }
+                Extern::MemoryShared(memory) => ExternVal::Memory(store.state.add_shared_memory(memory.clone())?),
                 Extern::Function(func) => {
                     func.item.validate_store(store)?;
                     ExternVal::Func(func.addr())

@@ -9,8 +9,8 @@ use crate::interpreter::ValueRef;
 use crate::store::TableInstance;
 use crate::{ArrayRef, Error, ExnRef, I31Ref, MemoryInstance, Result, Store, StructRef, Trap, WasmValue};
 use tinywasm_types::{
-    AbstractHeapType, Addr, CompositeType, FieldType, FuncType, GlobalType, MemAddr, MemoryType, StorageType,
-    TableAddr, TableType, TagAddr, TypeAddr, WasmType,
+    AbstractHeapType, Addr, CompositeType, FieldType, FuncType, GlobalType, MemoryType, StorageType, TableAddr,
+    TableType, TagAddr, TypeAddr, WasmType,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -379,13 +379,7 @@ impl Memory {
         if ty.shared() {
             return Err(Error::UnsupportedFeature("use MemoryShared for shared memory"));
         }
-        let addr = MemAddr::try_from(store.state.memories.len())
-            .map_err(|_| Error::UnsupportedFeature("too many memories"))?;
-        if addr >= crate::store::SHARED_MEM_BIT {
-            return Err(Error::UnsupportedFeature("too many memories"));
-        }
-        let limiter = store.engine.config().resource_limiter.clone();
-        store.state.memories.push(MemoryInstance::new(ty, limiter.as_deref())?);
+        let addr = store.state.new_memory(ty, store.engine.config().resource_limiter.as_deref())?;
         Ok(Self(StoreItem::new(store.id(), addr)))
     }
 
@@ -468,16 +462,12 @@ impl Memory {
 
     /// Reads exactly `dst.len()` bytes from memory.
     pub fn read_exact(&self, store: &Store, offset: usize, dst: &mut [u8]) -> Result<()> {
-        let mem = self.instance(store)?;
-        mem.inner
-            .read_exact(offset, dst)
-            .ok_or_else(|| crate::store::memory_oob(offset, dst.len(), mem.inner.len()).into())
+        Ok(self.instance(store)?.inner.read_exact(offset, dst)?)
     }
 
     /// Reads `len` bytes from memory into a newly allocated buffer.
     pub fn read_vec(&self, store: &Store, offset: usize, len: usize) -> Result<Vec<u8>> {
-        let mem = self.instance(store)?;
-        mem.inner.read_vec(offset, len).ok_or_else(|| crate::store::memory_oob(offset, len, mem.inner.len()).into())
+        Ok(self.instance(store)?.inner.read_vec(offset, len)?)
     }
 
     /// Grows the memory by the given number of pages.
@@ -497,22 +487,17 @@ impl Memory {
 
     /// Copy a slice of memory to another place in memory.
     pub fn copy_within(&self, store: &mut Store, src: usize, dst: usize, len: usize) -> Result<()> {
-        self.instance_mut(store)?.copy_within(dst, src, len)?;
-        Ok(())
+        Ok(self.instance_mut(store)?.inner.copy_within(dst, src, len)?)
     }
 
     /// Fill a slice of memory with a value.
     pub fn fill(&self, store: &mut Store, offset: usize, len: usize, val: u8) -> Result<()> {
-        let mem = self.instance_mut(store)?;
-        mem.inner.fill(offset, len, val).ok_or_else(|| crate::store::memory_oob(offset, len, mem.inner.len()).into())
+        Ok(self.instance_mut(store)?.inner.fill(offset, len, val)?)
     }
 
     /// Copies a full slice into memory.
     pub fn copy_from_slice(&self, store: &mut Store, offset: usize, data: &[u8]) -> Result<()> {
-        let mem = self.instance_mut(store)?;
-        mem.inner
-            .write_all(offset, data)
-            .ok_or_else(|| crate::store::memory_oob(offset, data.len(), mem.inner.len()).into())
+        Ok(self.instance_mut(store)?.inner.write_all(offset, data)?)
     }
 
     /// Copies a nul-terminated C string into memory.

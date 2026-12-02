@@ -2,7 +2,7 @@ use tinywasm_types::{MemoryArch, MemoryType};
 
 use crate::{Error, ResourceLimiter, Result, Trap};
 
-use super::{MemoryStorage, memory_oob};
+use super::MemoryStorage;
 
 const MEMORY64_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -44,6 +44,15 @@ impl MemoryInstance {
         }
     }
 
+    /// Returns the new page count and byte length if the growth fits all limits.
+    pub(super) fn growth_target(kind: MemoryType, pages: usize, delta: i64) -> Option<(usize, usize)> {
+        let new_pages = pages.checked_add(usize::try_from(delta).ok()?)?;
+        if new_pages as u64 > Self::page_count_max(kind) {
+            return None;
+        }
+        Some((new_pages, Self::host_size(kind, new_pages as u64)?))
+    }
+
     pub(crate) fn new(kind: MemoryType, limiter: Option<&dyn ResourceLimiter>) -> Result<Self> {
         if kind.shared() && kind.page_count_max_declared().is_none() {
             return Err(Error::UnsupportedFeature("shared memory requires a maximum"));
@@ -77,8 +86,7 @@ impl MemoryInstance {
             return cold!(Err(Trap::OutOfMemory.into()));
         }
 
-        let max_len = Self::host_size(kind, max_pages).unwrap_or(usize::MAX);
-        let storage = MemoryStorage::try_new(kind.arch(), initial_len, max_len)?;
+        let storage = MemoryStorage::try_new(initial_len)?;
         Ok(Self { kind, inner: storage, page_count: kind.page_count_initial() as usize })
     }
 
@@ -90,10 +98,6 @@ impl MemoryInstance {
         len: usize,
     ) -> Result<(), Trap> {
         self.inner.copy_from(dst, &src_mem.inner, src, len)
-    }
-
-    pub(crate) fn copy_within(&mut self, dst: usize, src: usize, len: usize) -> Result<(), Trap> {
-        cold_err!(self.inner.copy_within(dst, src, len).ok_or_else(|| memory_oob(dst, len, self.inner.len())))
     }
 
     pub(crate) fn grow(
@@ -113,20 +117,7 @@ impl MemoryInstance {
         limiter: Option<&dyn ResourceLimiter>,
     ) -> Result<Option<i64>, Trap> {
         let current_pages = *page_count;
-        let Some(new_pages) = usize::try_from(pages_delta).ok().and_then(|delta| current_pages.checked_add(delta))
-        else {
-            return cold!(Ok(None));
-        };
-        let max_pages = Self::page_count_max(kind).try_into().unwrap_or(usize::MAX);
-
-        if new_pages > max_pages {
-            return cold!({
-                crate::log::debug!("memory.grow failed: new_pages={}, max_pages={}", new_pages, max_pages);
-                Ok(None)
-            });
-        }
-
-        let Some(new_size) = Self::host_size(kind, new_pages as u64) else {
+        let Some((new_pages, new_size)) = Self::growth_target(kind, current_pages, pages_delta) else {
             return cold!(Ok(None));
         };
         if new_size == inner.len() {

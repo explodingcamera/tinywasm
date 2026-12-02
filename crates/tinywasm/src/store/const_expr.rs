@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use tinywasm_types::*;
 
-use super::{State, default_value};
+use super::{ModuleAddresses, State, default_value};
 use crate::interpreter::{InternalValue, RuntimeValue, Value32, Value64, Value128, ValueRef};
 use crate::{Error, Result, Trap};
 
@@ -45,76 +45,68 @@ fn alloc_object(
 }
 
 #[inline]
+fn simple_const(
+    state: &State,
+    instruction: &ConstInstruction,
+    global_addrs: &[GlobalAddr],
+    func_addrs: &ModuleAddresses,
+) -> Result<Option<RuntimeValue>> {
+    use ConstInstruction::*;
+
+    let value = match instruction {
+        I32Const(value) => RuntimeValue::Value32(*value as u32),
+        I64Const(value) => RuntimeValue::Value64(*value as u64),
+        F32Const(value) => RuntimeValue::Value32(value.to_bits()),
+        F64Const(value) => RuntimeValue::Value64(value.to_bits()),
+        V128Const(value) => RuntimeValue::Value128(Value128(*value)),
+        GlobalGet32(index) => {
+            let addr = resolve(global_addrs, *index, "global")?;
+            RuntimeValue::Value32(Value32::global_get(&state.globals, addr))
+        }
+        GlobalGet64(index) => {
+            let addr = resolve(global_addrs, *index, "global")?;
+            RuntimeValue::Value64(Value64::global_get(&state.globals, addr))
+        }
+        GlobalGet128(index) => {
+            let addr = resolve(global_addrs, *index, "global")?;
+            RuntimeValue::Value128(Value128::global_get(&state.globals, addr))
+        }
+        GlobalGetRef(index) => {
+            let addr = resolve(global_addrs, *index, "global")?;
+            RuntimeValue::ValueRef(ValueRef::global_get(&state.globals, addr))
+        }
+        RefNull(_) => RuntimeValue::ValueRef(ValueRef::NULL),
+        RefFunc(func) => {
+            let addr = func_addrs.get(func.index()).ok_or_else(|| {
+                Error::Other(error_message!("const expression item not found" | "function {} not found", func.index()))
+            })?;
+            RuntimeValue::ValueRef(ValueRef::from_category_addr(addr))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// Evaluates a module initializer, without allocating a stack for simple constants.
+#[inline]
 pub(super) fn eval_const(
     state: &mut State,
     instructions: &[ConstInstruction],
     global_addrs: &[GlobalAddr],
-    func_addrs: &[FuncAddr],
+    func_addrs: &ModuleAddresses,
     type_addrs: &[TypeAddr],
 ) -> Result<RuntimeValue> {
     use ConstInstruction::*;
 
-    if let [instruction] = instructions {
-        match instruction {
-            I32Const(value) => return Ok(RuntimeValue::Value32(*value as u32)),
-            I64Const(value) => return Ok(RuntimeValue::Value64(*value as u64)),
-            F32Const(value) => return Ok(RuntimeValue::Value32(value.to_bits())),
-            F64Const(value) => return Ok(RuntimeValue::Value64(value.to_bits())),
-            V128Const(value) => return Ok(RuntimeValue::Value128(Value128(*value))),
-            GlobalGet32(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                return Ok(RuntimeValue::Value32(Value32::global_get(&state.globals, addr)));
-            }
-            GlobalGet64(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                return Ok(RuntimeValue::Value64(Value64::global_get(&state.globals, addr)));
-            }
-            GlobalGet128(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                return Ok(RuntimeValue::Value128(Value128::global_get(&state.globals, addr)));
-            }
-            GlobalGetRef(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                return Ok(RuntimeValue::ValueRef(ValueRef::global_get(&state.globals, addr)));
-            }
-            RefNull(_) => return Ok(RuntimeValue::ValueRef(ValueRef::NULL)),
-            RefFunc(func) => {
-                let addr = resolve(func_addrs, func.index(), "function")?;
-                return Ok(RuntimeValue::ValueRef(ValueRef::from_category_addr(addr)));
-            }
-            _ => {}
-        }
+    if let [instruction] = instructions
+        && let Some(value) = simple_const(state, instruction, global_addrs, func_addrs)?
+    {
+        return Ok(value);
     }
 
     let mut stack = Vec::new();
     for instruction in instructions {
         match instruction {
-            I32Const(value) => stack.push(RuntimeValue::Value32(*value as u32)),
-            I64Const(value) => stack.push(RuntimeValue::Value64(*value as u64)),
-            F32Const(value) => stack.push(RuntimeValue::Value32(value.to_bits())),
-            F64Const(value) => stack.push(RuntimeValue::Value64(value.to_bits())),
-            V128Const(value) => stack.push(RuntimeValue::Value128(Value128(*value))),
-            GlobalGet32(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                stack.push(RuntimeValue::Value32(Value32::global_get(&state.globals, addr)));
-            }
-            GlobalGet64(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                stack.push(RuntimeValue::Value64(Value64::global_get(&state.globals, addr)));
-            }
-            GlobalGet128(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                stack.push(RuntimeValue::Value128(Value128::global_get(&state.globals, addr)));
-            }
-            GlobalGetRef(index) => {
-                let addr = resolve(global_addrs, *index, "global")?;
-                stack.push(RuntimeValue::ValueRef(ValueRef::global_get(&state.globals, addr)));
-            }
-            RefNull(_) => stack.push(RuntimeValue::ValueRef(ValueRef::NULL)),
-            RefFunc(func) => {
-                let addr = resolve(func_addrs, func.index(), "function")?;
-                stack.push(RuntimeValue::ValueRef(ValueRef::from_category_addr(addr)));
-            }
             RefI31 => {
                 let value = stack.pop().ok_or_else(|| Error::other("const stack underflow"))?;
                 let RuntimeValue::Value32(value) = value else {
@@ -131,30 +123,17 @@ pub(super) fn eval_const(
             }
             StructNew(type_index) | StructNewDefault(type_index) => {
                 let type_addr = resolve(type_addrs, *type_index, "type")?;
-                let field_count = state
+                let fields = &state
                     .get_type(type_addr)
                     .as_struct()
                     .ok_or_else(|| Error::other("GC constant type is not a struct"))?
-                    .fields
-                    .len();
-                let default = matches!(instruction, StructNewDefault(_));
-                state.gc.check_allocation(field_count, state.gc_type_has_references(type_addr))?;
-                let mut values = Vec::new();
-                cold_err!(values.try_reserve_exact(field_count)).map_err(|_| Trap::OutOfMemory)?;
-                if default {
-                    values.extend(
-                        state
-                            .get_type(type_addr)
-                            .as_struct()
-                            .unwrap()
-                            .fields
-                            .iter()
-                            .map(|field| default_value(field.storage)),
-                    );
+                    .fields;
+                let mut values = state.reserve_gc_values(type_addr, fields.len())?;
+                if matches!(instruction, StructNewDefault(_)) {
+                    values.extend(fields.iter().map(|field| default_value(field.storage)));
                 } else {
-                    for index in (0..field_count).rev() {
-                        let storage = state.get_type(type_addr).as_struct().unwrap().fields[index].storage;
-                        values.push(pop_value(&mut stack, storage)?);
+                    for field in fields.iter().rev() {
+                        values.push(pop_value(&mut stack, field.storage)?);
                     }
                     values.reverse();
                 }
@@ -190,9 +169,7 @@ pub(super) fn eval_const(
                     .ok_or_else(|| Error::other("GC constant type is not an array"))?
                     .field
                     .storage;
-                state.gc.check_allocation(*len as usize, state.gc_type_has_references(type_addr))?;
-                let mut values = Vec::new();
-                cold_err!(values.try_reserve_exact(*len as usize)).map_err(|_| Trap::OutOfMemory)?;
+                let mut values = state.reserve_gc_values(type_addr, *len as usize)?;
                 for _ in 0..*len {
                     values.push(pop_value(&mut stack, storage)?);
                 }
@@ -227,6 +204,7 @@ pub(super) fn eval_const(
                 };
                 stack.push(RuntimeValue::Value64(out as u64));
             }
+            _ => stack.push(simple_const(state, instruction, global_addrs, func_addrs)?.expect("simple constant")),
         }
     }
 

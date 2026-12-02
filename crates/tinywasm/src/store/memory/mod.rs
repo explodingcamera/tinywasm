@@ -1,4 +1,4 @@
-use crate::interpreter::Value128;
+use crate::{Result, Trap, interpreter::Value128};
 
 mod instance;
 #[cfg(feature = "std")]
@@ -18,8 +18,16 @@ pub(crate) trait MemValue<const N: usize>: Copy + Default {
     /// Store a value in memory.
     fn to_mem_bytes(self) -> [u8; N];
     fn from_mem_bytes(bytes: [u8; N]) -> Self;
-    fn load_at(mem: &MemoryStorage, addr: usize) -> core::result::Result<Self, crate::Trap>;
-    fn store_at(self, mem: &mut MemoryStorage, addr: usize) -> core::result::Result<(), crate::Trap>;
+
+    #[inline(always)]
+    fn load_at(mem: &MemoryStorage, addr: usize) -> Result<Self, Trap> {
+        Ok(Self::from_mem_bytes(*cold_err!(mem.read_fixed::<N>(addr))?))
+    }
+
+    #[inline(always)]
+    fn store_at(self, mem: &mut MemoryStorage, addr: usize) -> Result<(), Trap> {
+        mem.write_fixed::<N>(addr, &self.to_mem_bytes())
+    }
 }
 
 macro_rules! impl_mem_traits {
@@ -36,15 +44,6 @@ macro_rules! impl_mem_traits {
                     Self::from_le_bytes(bytes)
                 }
 
-                #[inline(always)]
-                fn load_at(mem: &MemoryStorage, addr: usize) -> core::result::Result<Self, crate::Trap> {
-                    Ok(Self::from_le_bytes(*cold_err!(mem.read_fixed::<$size>(addr))?))
-                }
-
-                #[inline(always)]
-                fn store_at(self, mem: &mut MemoryStorage, addr: usize) -> core::result::Result<(), crate::Trap> {
-                    mem.write_fixed::<$size>(addr, &self.to_mem_bytes())
-                }
             }
         )*
     };
@@ -61,16 +60,6 @@ impl MemValue<16> for Value128 {
     #[inline(always)]
     fn from_mem_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
-    }
-
-    #[inline(always)]
-    fn load_at(mem: &MemoryStorage, addr: usize) -> core::result::Result<Self, crate::Trap> {
-        Ok(Self(*cold_err!(mem.read_fixed::<16>(addr))?))
-    }
-
-    #[inline(always)]
-    fn store_at(self, mem: &mut MemoryStorage, addr: usize) -> core::result::Result<(), crate::Trap> {
-        mem.write_fixed::<16>(addr, &self.0)
     }
 }
 

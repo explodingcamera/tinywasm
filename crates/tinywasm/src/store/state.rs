@@ -4,7 +4,7 @@ use super::*;
 use crate::UnwrapExt;
 use crate::engine::Config;
 use crate::interpreter::{InternalValue, Value32, Value64, Value128};
-use crate::store::memory::memory_oob;
+use crate::store::memory::{MemoryStorage, memory_oob};
 
 /// Global state that can be manipulated by WebAssembly programs
 ///
@@ -26,77 +26,78 @@ pub(crate) struct State {
     pub(crate) roots: gc::Roots,
 }
 
-// Shared accesses run under a lock in an out-of-line helper.
-// Atomic operations keep the lock inline with `with_memory!(@lock_inline ...)`.
-macro_rules! with_memory {
-    (@lock_inline $state:expr, $addr:expr, |$memory:ident, $kind:ident| $body:block) => {{
-        let state = &mut $state;
-        let addr = $addr;
-        #[cfg(feature = "std")]
-        let mut guard;
-        #[cfg(feature = "std")]
-        let (kind, bytes) = if addr & $crate::store::SHARED_MEM_BIT != 0 {
-            guard = state.shared_memories[(addr & !$crate::store::SHARED_MEM_BIT) as usize].lock();
-            (guard.kind, &mut *guard.inner)
-        } else {
-            let ordinary = state.memories.get_mut(addr as usize).unwrap_invariant();
-            (ordinary.kind, &mut ordinary.inner)
-        };
-        #[cfg(not(feature = "std"))]
-        let (kind, bytes) = {
-            let ordinary = state.get_mem_mut(addr);
-            (ordinary.kind, &mut ordinary.inner)
-        };
-        #[allow(unused_variables)]
-        let $kind = kind;
-        let $memory = bytes;
-        $body
-    }};
-    ($state:expr, $addr:expr, |$memory:ident, $kind:ident| $body:block) => {{
-        let state = &mut $state;
-        let addr = $addr;
-        #[cfg(feature = "std")]
-        let result = if addr & $crate::store::SHARED_MEM_BIT != 0 {
-            $crate::store::with_shared_memory(state, addr, move |$memory, kind| {
-                #[allow(unused_variables)]
-                let $kind = kind;
-                $body
-            })
-        } else {
-            let ordinary = state.memories.get_mut(addr as usize).unwrap_invariant();
-            #[allow(unused_variables)]
-            let $kind = ordinary.kind;
-            let $memory = &mut ordinary.inner;
-            $body
-        };
-        #[cfg(not(feature = "std"))]
-        let result = {
-            let ordinary = state.get_mem_mut(addr);
-            #[allow(unused_variables)]
-            let $kind = ordinary.kind;
-            let $memory = &mut ordinary.inner;
-            $body
-        };
-        result
-    }};
-}
-pub(crate) use with_memory;
-
-/// Runs `body` on a shared memory's bytes while holding its lock.
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-pub(crate) fn with_shared_memory<R>(
-    state: &mut State,
-    addr: MemAddr,
-    body: impl FnOnce(&mut super::memory::MemoryStorage, MemoryType) -> R,
-) -> R {
-    let mut guard = state.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
-    let kind = guard.kind;
-    body(&mut guard.inner, kind)
-}
-
 impl State {
+    /// Allocates a linear memory and returns its address in the appropriate backing.
+    pub(crate) fn new_memory(&mut self, ty: MemoryType, limiter: Option<&dyn ResourceLimiter>) -> Result<MemAddr> {
+        let instance = cold_err!(MemoryInstance::new(ty, limiter))?;
+        #[cfg(feature = "std")]
+        if ty.shared() {
+            return self.add_shared_memory(MemoryShared::from_instance(instance));
+        }
+        let addr =
+            MemAddr::try_from(self.memories.len()).map_err(|_| Error::UnsupportedFeature("too many memories"))?;
+        if addr >= SHARED_MEM_BIT {
+            return Err(Error::UnsupportedFeature("too many memories"));
+        }
+        self.memories.push(instance);
+        Ok(addr)
+    }
+
+    /// Registers a shared backing, including when imported through multiple store slots.
+    #[cfg(feature = "std")]
+    pub(crate) fn add_shared_memory(&mut self, memory: MemoryShared) -> Result<MemAddr> {
+        let addr = MemAddr::try_from(self.shared_memories.len())
+            .map_err(|_| Error::UnsupportedFeature("too many shared memories"))?;
+        if addr >= SHARED_MEM_BIT - 1 {
+            return Err(Error::UnsupportedFeature("too many shared memories"));
+        }
+        self.shared_memories.push(memory);
+        Ok(addr | SHARED_MEM_BIT)
+    }
+
+    /// Accesses memory bytes, keeping the shared lock off the ordinary memory path.
+    ///
+    /// Hot callers use `move` closures so values needed by the shared path stay in registers.
+    #[inline(always)]
+    pub(crate) fn with_memory<R>(
+        &mut self,
+        addr: MemAddr,
+        body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R,
+    ) -> R {
+        #[cfg(feature = "std")]
+        if addr & SHARED_MEM_BIT != 0 {
+            return self.with_shared_memory(addr, body);
+        }
+        let memory = self.get_mem_mut(addr);
+        body(&mut memory.inner, memory.kind)
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    fn with_shared_memory<R>(&self, addr: MemAddr, body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R) -> R {
+        let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
+        let kind = guard.kind;
+        body(&mut guard.inner, kind)
+    }
+
+    /// Accesses memory for an atomic instruction, inlining the shared lock.
+    #[inline(always)]
+    pub(crate) fn with_atomic_memory<R>(
+        &mut self,
+        addr: MemAddr,
+        body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R,
+    ) -> R {
+        #[cfg(feature = "std")]
+        if addr & SHARED_MEM_BIT != 0 {
+            let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
+            let kind = guard.kind;
+            return body(&mut guard.inner, kind);
+        }
+        let memory = self.get_mem_mut(addr);
+        body(&mut memory.inner, memory.kind)
+    }
+
     /// Returns the immutable memory type without taking a shared-memory lock.
     pub(crate) fn memory_type(&self, addr: MemAddr) -> MemoryType {
         #[cfg(feature = "std")]
@@ -153,28 +154,28 @@ impl State {
                     .same_instance(&self.shared_memories[(src_addr & !SHARED_MEM_BIT) as usize]));
 
         if same_memory {
-            return with_memory!(*self, dst_addr, |memory, kind| {
-                memory.copy_within(dst, src, size).ok_or_else(|| memory_oob(dst, size, memory.len()))
-            });
+            return self.with_memory(dst_addr, |memory, _| memory.copy_within(dst, src, size));
         }
 
         // Never hold two backing locks, since another store may copy in the opposite direction.
         // Growth cannot invalidate these ranges. Check both before changing the destination.
-        with_memory!(*self, src_addr, |source, kind| {
+        self.with_memory(src_addr, |source, _| {
             source.checked_range(src, size).ok_or_else(|| memory_oob(src, size, source.len()))
         })?;
-        with_memory!(*self, dst_addr, |destination, kind| {
+        self.with_memory(dst_addr, |destination, _| {
             destination.checked_range(dst, size).ok_or_else(|| memory_oob(dst, size, destination.len()))
         })?;
         let mut bytes = [0u8; 4096];
         for offset in (0..size).step_by(bytes.len()) {
             let chunk = bytes.len().min(size - offset);
             let buffer = &mut bytes[..chunk];
-            with_memory!(*self, src_addr, |source, kind| {
-                source.read_exact(src + offset, buffer).expect("source range checked before copy");
+            self.with_memory(src_addr, |source, _| {
+                source.read_exact(src + offset, buffer).expect_unreachable("source range checked before copy");
             });
-            with_memory!(*self, dst_addr, |destination, kind| {
-                destination.write_all(dst + offset, &bytes[..chunk]).expect("destination range checked before copy");
+            self.with_memory(dst_addr, |destination, _| {
+                destination
+                    .write_all(dst + offset, &bytes[..chunk])
+                    .expect_unreachable("destination range checked before copy");
             });
         }
         Ok(())
@@ -252,6 +253,14 @@ impl State {
         }
     }
 
+    /// Checks the allocation limit and reserves space for the object's values.
+    pub(crate) fn reserve_gc_values(&self, type_addr: TypeAddr, len: usize) -> Result<Vec<RuntimeValue>, Trap> {
+        self.gc.check_allocation(len, self.gc_type_has_references(type_addr))?;
+        let mut values = Vec::new();
+        cold_err!(values.try_reserve_exact(len)).map_err(|_| Trap::OutOfMemory)?;
+        Ok(values)
+    }
+
     /// Allocates an object, collecting from all runtime roots when needed.
     pub(crate) fn alloc_gc_object(
         &mut self,
@@ -305,14 +314,15 @@ impl State {
                 Trap::NullStructReference
             });
         }
-        let object = self.gc.get(reference).ok_or(Trap::InvalidReference)?;
+        let handle = self.gc.handle(reference).ok_or(Trap::InvalidReference)?;
+        let object = self.gc.get_handle(handle).ok_or(Trap::InvalidReference)?;
         let gc::GcObjectKind::Composite(type_addr) = object.kind else {
             return Err(Trap::InvalidReference);
         };
         if !self.type_addr_is_subtype(type_addr, expected_type) {
             return Err(Trap::InvalidReference);
         }
-        self.gc.handle(reference).ok_or(Trap::InvalidReference)
+        Ok(handle)
     }
 
     /// Returns whether one canonical type is a subtype of another.
@@ -455,7 +465,7 @@ impl State {
     #[inline]
     pub(crate) fn get_mem_mut(&mut self, addr: MemAddr) -> &mut MemoryInstance {
         debug_assert_eq!(addr & SHARED_MEM_BIT, 0);
-        &mut self.memories[addr as usize]
+        self.memories.get_mut(addr as usize).unwrap_invariant()
     }
 
     /// Get the memory at the actual index in the store

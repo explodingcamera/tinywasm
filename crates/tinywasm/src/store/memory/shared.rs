@@ -8,7 +8,7 @@ use alloc::{
 use core::sync::atomic::{AtomicUsize, Ordering};
 use tinywasm_types::MemoryType;
 
-use super::{MemoryInstance, MemoryStorage, memory_oob};
+use super::{MemoryInstance, MemoryStorage};
 use crate::{ResourceLimiter, Result, Trap};
 
 /// A cloneable handle to one shared WebAssembly memory, importable into multiple stores.
@@ -179,13 +179,7 @@ impl MemoryShared {
                 let guard = self.lock();
                 (self.page_count(), guard.inner.len())
             };
-            let Some(new_pages) = usize::try_from(pages).ok().and_then(|delta| current_pages.checked_add(delta)) else {
-                return Ok(None);
-            };
-            if new_pages as u64 > MemoryInstance::page_count_max(kind) {
-                return Ok(None);
-            }
-            let Some(desired) = MemoryInstance::host_size(kind, new_pages as u64) else {
+            let Some((_, desired)) = MemoryInstance::growth_target(kind, current_pages, pages) else {
                 return Ok(None);
             };
             let allowed = desired == current || limiter.memory_growing(current, desired, maximum)?;
@@ -230,27 +224,27 @@ impl MemorySharedGuard<'_> {
 
     /// Reads exactly `dst.len()` bytes or returns an out-of-bounds trap.
     pub fn read_exact(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
-        self.inner.read_exact(offset, dst).ok_or_else(|| memory_oob(offset, dst.len(), self.len()).into())
+        Ok(self.inner.read_exact(offset, dst)?)
     }
 
     /// Reads `len` bytes into a newly allocated buffer.
     pub fn read_vec(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
-        self.inner.read_vec(offset, len).ok_or_else(|| memory_oob(offset, len, self.len()).into())
+        Ok(self.inner.read_vec(offset, len)?)
     }
 
     /// Copies a full slice into memory.
     pub fn copy_from_slice(&mut self, offset: usize, data: &[u8]) -> Result<()> {
-        self.inner.write_all(offset, data).ok_or_else(|| memory_oob(offset, data.len(), self.len()).into())
+        Ok(self.inner.write_all(offset, data)?)
     }
 
     /// Copies a range within the same memory.
     pub fn copy_within(&mut self, src: usize, dst: usize, len: usize) -> Result<()> {
-        self.inner.copy_within(dst, src, len).ok_or_else(|| memory_oob(dst, len, self.len()).into())
+        Ok(self.inner.copy_within(dst, src, len)?)
     }
 
     /// Fills a range with a byte value.
     pub fn fill(&mut self, offset: usize, len: usize, val: u8) -> Result<()> {
-        self.inner.fill(offset, len, val).ok_or_else(|| memory_oob(offset, len, self.len()).into())
+        Ok(self.inner.fill(offset, len, val)?)
     }
 
     /// Grows the memory by the given number of pages, returning its previous page count.

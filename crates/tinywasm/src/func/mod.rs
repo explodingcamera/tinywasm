@@ -177,7 +177,7 @@ impl Function {
             };
             return match host.typed_callback() {
                 Some(callback) => {
-                    let arguments = store.push_call_values::<false>(type_addr, params, value_stack_base)?;
+                    let arguments = store.push_call_values::<false, true>(type_addr, params, value_stack_base)?;
                     let results = callback
                         .call(store, self.module_id, type_addr, arguments)
                         .inspect_err(|_| store.value_stack.truncate_to_base(value_stack_base))?;
@@ -212,7 +212,7 @@ impl Function {
             let wasm = store.code.funcs.wasm(self.addr());
             (wasm.type_addr, wasm.func.params, wasm.func.locals, wasm.func.max_stack)
         };
-        store.push_typed_values::<false>(type_addr, params, value_stack_base)?;
+        store.push_call_values::<false, false>(type_addr, params, value_stack_base)?;
         let locals_base = store
             .value_stack
             .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)

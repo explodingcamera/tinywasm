@@ -125,7 +125,7 @@ impl HostFunction {
             let (params, results) = values.split_at_mut(param_count);
             self.call_values(store, module_id, type_addr, params, results)
                 .map_err(|error| crate::Error::HostFunction(Box::new(error)))?;
-            store.push_call_values::<true>(type_addr, results.iter().cloned(), base)
+            store.push_call_values::<true, true>(type_addr, results.iter().cloned(), base)
         })
     }
 
@@ -326,7 +326,7 @@ where
         };
         store.value_stack.truncate_to_base(base);
         let result = cold_err!((self.func)(FuncContext { store, module_id }, params?))?;
-        store.push_call_values::<true>(type_addr, result.into_wasm_values(), base)
+        store.push_call_values::<true, true>(type_addr, result.into_wasm_values(), base)
     }
 }
 

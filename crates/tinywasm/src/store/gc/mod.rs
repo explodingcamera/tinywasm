@@ -1,8 +1,6 @@
 mod object;
 mod roots;
 
-use alloc::vec::Vec;
-use core::ops::Range;
 use tinywasm_types::{StorageType, WasmType};
 
 use crate::Trap;
@@ -52,13 +50,13 @@ pub(crate) fn push_value(stack: &mut ValueStack, value: RuntimeValue, storage: S
     stack.push_reserved(value)
 }
 
-/// Decodes numeric array elements from a data segment.
-pub(crate) fn data_range(
+/// Checks a segment range and returns its decoded numeric elements.
+pub(crate) fn data_values(
     storage: StorageType,
     data: &[u8],
     src: usize,
     len: usize,
-) -> Result<(Range<usize>, usize), Trap> {
+) -> Result<impl ExactSizeIterator<Item = RuntimeValue>, Trap> {
     let width = match storage {
         StorageType::I8 => 1,
         StorageType::I16 => 2,
@@ -71,26 +69,12 @@ pub(crate) fn data_range(
     else {
         return Err(super::memory::memory_oob(src, len.saturating_mul(width), data.len()));
     };
-    Ok((src..end, width))
-}
-
-/// Decodes numeric array elements from a data segment.
-pub(crate) fn decode_data(
-    storage: StorageType,
-    data: &[u8],
-    src: usize,
-    len: usize,
-) -> Result<Vec<RuntimeValue>, Trap> {
-    let (range, width) = data_range(storage, data, src, len)?;
-    let mut values = Vec::new();
-    cold_err!(values.try_reserve_exact(len)).map_err(|_| Trap::OutOfMemory)?;
-    values.extend(data[range].chunks_exact(width).map(|bytes| match width {
+    Ok(data[src..end].chunks_exact(width).map(move |bytes| match width {
         1 => RuntimeValue::Value32(u32::from(bytes[0])),
         2 => RuntimeValue::Value32(u32::from(u16::from_le_bytes(bytes.try_into().unwrap()))),
         4 => RuntimeValue::Value32(u32::from_le_bytes(bytes.try_into().unwrap())),
         8 => RuntimeValue::Value64(u64::from_le_bytes(bytes.try_into().unwrap())),
         16 => RuntimeValue::Value128(Value128(<[u8; 16]>::try_from(bytes).unwrap())),
         _ => unreachable!("invalid numeric array element width"),
-    }));
-    Ok(values)
+    }))
 }

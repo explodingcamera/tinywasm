@@ -210,7 +210,7 @@ impl<P: IntoWasmValues, R: FromWasmValues> FunctionTyped<P, R> {
             let mut store = store.enter_execution()?;
             store.call_stack.clear();
             store.value_stack.clear();
-            store.push_typed_values::<false>(type_addr, params.into_wasm_values(), StackBase::default())?;
+            store.push_call_values::<false, false>(type_addr, params.into_wasm_values(), StackBase::default())?;
             let locals_base = store
                 .value_stack
                 .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)

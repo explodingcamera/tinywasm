@@ -104,6 +104,7 @@ pub(crate) enum RuntimeValue {
 }
 
 impl RuntimeValue {
+    #[inline]
     pub(crate) fn into_wasm(self, store: &mut Store, ty: WasmType) -> Result<WasmValue> {
         Ok(match (self, ty) {
             (Self::Value32(value), WasmType::I32) => WasmValue::I32(value as i32),

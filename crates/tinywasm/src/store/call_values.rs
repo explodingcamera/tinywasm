@@ -1,5 +1,5 @@
 use super::*;
-use crate::interpreter::{ScalarValues, ValueRef};
+use crate::interpreter::ScalarValues;
 
 /// The part of the function signature used to read call values.
 #[derive(Clone, Copy)]
@@ -25,8 +25,7 @@ pub(crate) struct CallValueIter<'a> {
     index: StackBase,
     position: usize,
     len: usize,
-    stack_end: StackBase,
-    scalars: Option<ScalarValues>,
+    scalars: Option<(StackBase, ScalarValues)>,
 }
 
 impl Iterator for CallValueIter<'_> {
@@ -37,18 +36,7 @@ impl Iterator for CallValueIter<'_> {
             return None;
         }
         let ty = self.types.select(self.store.state.get_canonical_func_type(self.type_addr))[self.position];
-        let value = match (self.scalars, ty) {
-            (Some(scalars), WasmType::I32 | WasmType::F32) if self.index.s32 == self.stack_end.s32 => {
-                RuntimeValue::Value32(scalars.acc32).into_wasm(self.store, ty)
-            }
-            (Some(scalars), WasmType::Ref(_)) if self.index.s32 == self.stack_end.s32 => {
-                RuntimeValue::ValueRef(ValueRef::from_raw(scalars.acc32)).into_wasm(self.store, ty)
-            }
-            (Some(scalars), WasmType::I64 | WasmType::F64) if self.index.s64 == self.stack_end.s64 => {
-                RuntimeValue::Value64(scalars.acc64).into_wasm(self.store, ty)
-            }
-            _ => self.store.stack_value(ty, &mut self.index),
-        };
+        let value = self.store.stack_value(ty, &mut self.index, self.scalars);
         self.position += 1;
         Some(value.expect_unreachable("invalid typed host value"))
     }
@@ -85,12 +73,12 @@ impl Store {
         if references != 0 {
             self.state.roots.reserve(references)?;
         }
-        let stack_end = self.value_stack.base();
-        Ok(CallValueIter { store: self, type_addr, types, index, position: 0, len, stack_end, scalars })
+        let scalars = scalars.map(|scalars| (self.value_stack.base(), scalars));
+        Ok(CallValueIter { store: self, type_addr, types, index, position: 0, len, scalars })
     }
 
-    /// Validates call values, retaining the last scalar in each lane outside the stack.
-    pub(crate) fn push_call_values<const RESULTS: bool>(
+    /// Validates call values, optionally retaining the last scalar in each lane outside the stack.
+    pub(crate) fn push_call_values<const RESULTS: bool, const CACHE_SCALARS: bool>(
         &mut self,
         type_addr: TypeAddr,
         mut values: impl Iterator<Item = WasmValue>,
@@ -99,8 +87,14 @@ impl Store {
         let result = (|| {
             let ty = self.state.get_canonical_func_type(type_addr);
             let expected = if RESULTS { ty.results() } else { ty.params() };
-            let last32 = expected.iter().rposition(|ty| ValueLane::from(ty) == ValueLane::S32);
-            let last64 = expected.iter().rposition(|ty| ValueLane::from(ty) == ValueLane::S64);
+            let (last32, last64) = if CACHE_SCALARS {
+                (
+                    expected.iter().rposition(|ty| ValueLane::from(ty) == ValueLane::S32),
+                    expected.iter().rposition(|ty| ValueLane::from(ty) == ValueLane::S64),
+                )
+            } else {
+                (None, None)
+            };
             let mut scalars = ScalarValues::default();
             for (position, &ty) in expected.iter().enumerate() {
                 let value = values.next().ok_or_else(|| Error::other("not enough typed function values"))?;

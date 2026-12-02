@@ -57,9 +57,20 @@ impl GcHeap {
     #[inline]
     /// Resolves a compact reference to its generation-checked arena handle.
     pub(crate) fn handle(&self, value: ValueRef) -> Option<Handle> {
+        Self::lookup(&self.directory, value)
+    }
+
+    fn lookup(directory: &[(u32, Handle)], value: ValueRef) -> Option<Handle> {
         let key = value.addr()?;
-        let index = self.directory.binary_search_by_key(&key, |entry| entry.0).ok()?;
-        Some(self.directory[index].1)
+        let index = directory.binary_search_by_key(&key, |entry| entry.0).ok()?;
+        Some(directory[index].1)
+    }
+
+    fn traced_handle(directory: &[(u32, Handle)], value: RuntimeValue) -> Option<Handle> {
+        match value {
+            RuntimeValue::ValueRef(value) => Self::lookup(directory, value),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -138,10 +149,7 @@ impl GcHeap {
     }
 
     pub(crate) fn set(&mut self, object: Handle, index: usize, value: RuntimeValue) -> Option<()> {
-        let reference = match value {
-            RuntimeValue::ValueRef(value) => self.handle(value),
-            _ => None,
-        };
+        let reference = Self::traced_handle(&self.directory, value);
         let object = self.objects.get_mut(object)?;
         *object.values.get_mut(index)? = value;
         if let Some(references) = &mut object.references {
@@ -151,19 +159,23 @@ impl GcHeap {
     }
 
     /// Replaces a contiguous range and updates its traced references.
-    pub(crate) fn set_slice(&mut self, object: Handle, index: usize, values: &[RuntimeValue]) -> Option<()> {
+    pub(crate) fn write_values(
+        &mut self,
+        object: Handle,
+        index: usize,
+        values: impl ExactSizeIterator<Item = RuntimeValue>,
+    ) -> Option<()> {
         let end = index.checked_add(values.len())?;
-        let directory = &self.directory;
         let object = self.objects.get_mut(object)?;
-        object.values.get_mut(index..end)?.copy_from_slice(values);
+        let slots = object.values.get_mut(index..end)?;
         if let Some(references) = &mut object.references {
-            for (reference, value) in references[index..end].iter_mut().zip(values) {
-                *reference = match value {
-                    RuntimeValue::ValueRef(value) => value.addr().and_then(|key| {
-                        directory.binary_search_by_key(&key, |entry| entry.0).ok().map(|index| directory[index].1)
-                    }),
-                    _ => None,
-                };
+            for ((slot, reference), value) in slots.iter_mut().zip(&mut references[index..end]).zip(values) {
+                *slot = value;
+                *reference = Self::traced_handle(&self.directory, value);
+            }
+        } else {
+            for (slot, value) in slots.iter_mut().zip(values) {
+                *slot = value;
             }
         }
         Some(())
@@ -171,10 +183,7 @@ impl GcHeap {
 
     /// Fills a contiguous range and updates its traced references.
     pub(crate) fn fill(&mut self, object: Handle, range: core::ops::Range<usize>, value: RuntimeValue) -> Option<()> {
-        let reference = match value {
-            RuntimeValue::ValueRef(value) => self.handle(value),
-            _ => None,
-        };
+        let reference = Self::traced_handle(&self.directory, value);
         let object = self.objects.get_mut(object)?;
         object.values.get_mut(range.clone())?.fill(value);
         if let Some(references) = &mut object.references {
@@ -191,10 +200,7 @@ impl GcHeap {
     /// Reclaims objects unreachable from runtime roots.
     pub(crate) fn collect(&mut self, roots: impl IntoIterator<Item = ValueRef>) -> Result<(), AllocError> {
         let directory = &self.directory;
-        let root_handles = roots.into_iter().filter_map(|value| {
-            let key = value.addr()?;
-            Some(directory.get(directory.binary_search_by_key(&key, |entry| entry.0).ok()?)?.1)
-        });
+        let root_handles = roots.into_iter().filter_map(|value| Self::lookup(directory, value));
         self.objects.collect(root_handles)?;
         self.directory.retain(|(_, handle)| self.objects.get(*handle).is_some());
         Ok(())
