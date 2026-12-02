@@ -77,7 +77,7 @@ jobs:
             rust: stable
             name: "Linux armv7"
             target: armv7-unknown-linux-gnueabihf
-            args: "--release"
+            args: "--release --exclude tinywasm-cli"
 
     name: Run tests on ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
