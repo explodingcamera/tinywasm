@@ -27,7 +27,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// Allocates a linear memory and returns its address in the appropriate backing.
+    /// Allocates a memory and returns its store address.
     pub(crate) fn new_memory(&mut self, ty: MemoryType, limiter: Option<&dyn ResourceLimiter>) -> Result<MemAddr> {
         let instance = cold_err!(MemoryInstance::new(ty, limiter))?;
         #[cfg(feature = "std")]
@@ -43,7 +43,7 @@ impl State {
         Ok(addr)
     }
 
-    /// Registers a shared backing, including when imported through multiple store slots.
+    /// Adds a store slot for a shared memory. Slots may share a backing.
     #[cfg(feature = "std")]
     pub(crate) fn add_shared_memory(&mut self, memory: MemoryShared) -> Result<MemAddr> {
         let addr = MemAddr::try_from(self.shared_memories.len())
@@ -55,9 +55,9 @@ impl State {
         Ok(addr | SHARED_MEM_BIT)
     }
 
-    /// Accesses memory bytes, keeping the shared lock off the ordinary memory path.
+    /// Accesses memory bytes. Shared memories take the lock in an out-of-line call.
     ///
-    /// Hot callers use `move` closures so values needed by the shared path stay in registers.
+    /// Use `move` in hot callers to avoid spilling closure captures.
     #[inline(always)]
     pub(crate) fn with_memory<R>(
         &mut self,
@@ -81,7 +81,7 @@ impl State {
         body(&mut guard.inner, kind)
     }
 
-    /// Accesses memory for an atomic instruction, inlining the shared lock.
+    /// Accesses memory for an atomic instruction with the shared lock inlined.
     #[inline(always)]
     pub(crate) fn with_atomic_memory<R>(
         &mut self,
@@ -229,36 +229,7 @@ impl State {
         if let Some(type_addr) = ty.type_index() {
             return matches!(types[type_addr as usize].composite, CompositeType::Struct(_) | CompositeType::Array(_));
         }
-        matches!(
-            ty.abstract_heap_type(),
-            Some(
-                AbstractHeapType::Any
-                    | AbstractHeapType::Eq
-                    | AbstractHeapType::Struct
-                    | AbstractHeapType::Array
-                    | AbstractHeapType::Extern
-                    | AbstractHeapType::Exn
-            )
-        )
-    }
-
-    #[inline]
-    pub(crate) fn gc_type_has_references(&self, type_addr: TypeAddr) -> bool {
-        match &self.get_type(type_addr).composite {
-            CompositeType::Struct(ty) => {
-                ty.fields.iter().any(|field| matches!(field.storage, StorageType::Value(WasmType::Ref(_))))
-            }
-            CompositeType::Array(ty) => matches!(ty.field.storage, StorageType::Value(WasmType::Ref(_))),
-            CompositeType::Func(_) => unreachable!("GC object type is not a function"),
-        }
-    }
-
-    /// Checks the allocation limit and reserves space for the object's values.
-    pub(crate) fn reserve_gc_values(&self, type_addr: TypeAddr, len: usize) -> Result<Vec<RuntimeValue>, Trap> {
-        self.gc.check_allocation(len, self.gc_type_has_references(type_addr))?;
-        let mut values = Vec::new();
-        cold_err!(values.try_reserve_exact(len)).map_err(|_| Trap::OutOfMemory)?;
-        Ok(values)
+        ty.abstract_heap_type().is_some_and(AbstractHeapType::may_reference_gc_object)
     }
 
     /// Allocates an object, collecting from all runtime roots when needed.
@@ -268,14 +239,8 @@ impl State {
         values: Vec<RuntimeValue>,
         additional_roots: impl IntoIterator<Item = ValueRef>,
     ) -> Result<ValueRef, Trap> {
-        let trace_references = self.gc_type_has_references(type_addr);
-        if self.gc.should_collect(values.len(), trace_references) {
-            let roots = additional_roots.into_iter().chain(values.iter().filter_map(|value| match value {
-                RuntimeValue::ValueRef(value) => Some(*value),
-                _ => None,
-            }));
-            cold_err!(self.collect_gc(roots)).map_err(|_| Trap::OutOfMemory)?;
-        }
+        let trace_references = self.get_type(type_addr).composite.has_reference_fields();
+        self.collect_for_allocation(&values, trace_references, additional_roots)?;
         self.gc.alloc(type_addr, values, trace_references)
     }
 
@@ -286,27 +251,35 @@ impl State {
         payload: Vec<RuntimeValue>,
         additional_roots: impl IntoIterator<Item = ValueRef>,
     ) -> Result<ValueRef, Trap> {
-        let type_addr = self.get_tag(tag_addr).type_addr;
-        let mut trace_fields = Vec::new();
-        trace_fields.try_reserve_exact(payload.len()).map_err(|_| Trap::OutOfMemory)?;
-        trace_fields.extend(
-            self.get_canonical_func_type(type_addr)
-                .params()
-                .iter()
-                .map(|ty| Self::type_may_contain_gc_in(&self.canonical_types, ty)),
-        );
-        if self.gc.should_collect(payload.len(), true) {
-            let roots = additional_roots.into_iter().chain(payload.iter().filter_map(|value| match value {
-                RuntimeValue::ValueRef(value) => Some(*value),
-                _ => None,
-            }));
+        self.collect_for_allocation(&payload, true, additional_roots)?;
+        let params = self.canonical_types[self.tags[tag_addr as usize].type_addr as usize]
+            .as_func()
+            .expect("validated tag signature")
+            .params();
+        self.gc.alloc_exception(tag_addr, payload, |index| {
+            Self::type_may_contain_gc_in(&self.canonical_types, &params[index])
+        })
+    }
+
+    fn collect_for_allocation(
+        &mut self,
+        values: &[RuntimeValue],
+        trace_references: bool,
+        additional_roots: impl IntoIterator<Item = ValueRef>,
+    ) -> Result<(), Trap> {
+        if self.gc.should_collect(values.len(), trace_references) {
+            let roots = additional_roots.into_iter().chain(values.iter().filter_map(RuntimeValue::as_reference));
             cold_err!(self.collect_gc(roots)).map_err(|_| Trap::OutOfMemory)?;
         }
-        self.gc.alloc_exception(tag_addr, payload, &trace_fields)
+        Ok(())
     }
 
     /// Resolves a non-null object of the expected canonical type.
-    pub(crate) fn gc_object(&self, reference: ValueRef, expected_type: TypeAddr) -> Result<gc::Handle, Trap> {
+    pub(crate) fn gc_object(
+        &self,
+        reference: ValueRef,
+        expected_type: TypeAddr,
+    ) -> Result<(gc::Handle, &gc::GcObject), Trap> {
         if reference.is_null() {
             return Err(if self.get_type(expected_type).as_array().is_some() {
                 Trap::NullArrayReference
@@ -314,15 +287,11 @@ impl State {
                 Trap::NullStructReference
             });
         }
-        let handle = self.gc.handle(reference).ok_or(Trap::InvalidReference)?;
-        let object = self.gc.get_handle(handle).ok_or(Trap::InvalidReference)?;
-        let gc::GcObjectKind::Composite(type_addr) = object.kind else {
-            return Err(Trap::InvalidReference);
-        };
-        if !self.type_addr_is_subtype(type_addr, expected_type) {
+        let (handle, object) = self.gc.resolve(reference).ok_or(Trap::InvalidReference)?;
+        if !self.type_addr_is_subtype(object.composite_type()?, expected_type) {
             return Err(Trap::InvalidReference);
         }
-        Ok(handle)
+        Ok((handle, object))
     }
 
     /// Returns whether one canonical type is a subtype of another.
@@ -418,7 +387,7 @@ impl State {
             return self.ref_type_is_subtype(RefType::new_concrete(false, type_addr), expected);
         }
         if expected.abstract_heap_type() == Some(AbstractHeapType::Exn) {
-            return matches!(self.gc.get(value).map(|object| object.kind), Some(gc::GcObjectKind::Exception(_)));
+            return self.gc.get(value).is_some_and(|object| object.exception_tag().is_ok());
         }
         if value.is_i31() {
             return self.ref_type_is_subtype(RefType::new_abstract(false, AbstractHeapType::I31), expected);
@@ -428,7 +397,7 @@ impl State {
         }
 
         let Some(object) = self.gc.get(value) else { return false };
-        let gc::GcObjectKind::Composite(type_addr) = object.kind else { return false };
+        let Ok(type_addr) = object.composite_type() else { return false };
         let actual = RefType::new_concrete(false, type_addr);
         self.ref_type_is_subtype(actual, expected)
     }

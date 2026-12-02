@@ -25,6 +25,14 @@ pub enum AbstractHeapType {
     NoExtern,
 }
 
+impl AbstractHeapType {
+    /// Returns whether values of this type may need GC tracing.
+    #[inline]
+    pub const fn may_reference_gc_object(self) -> bool {
+        matches!(self, Self::Any | Self::Eq | Self::Struct | Self::Array | Self::Extern | Self::Exn)
+    }
+}
+
 /// A WebAssembly reference type.
 ///
 /// Packed as:

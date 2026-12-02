@@ -76,7 +76,7 @@ struct ModuleInstanceInner {
     exports: Shared<[Export]>,
 }
 
-/// An index space with arbitrary imports followed by contiguous local definitions.
+/// Store addresses for imports and a range for local definitions.
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub(crate) struct ModuleAddresses {
     imports: Box<[Addr]>,
@@ -84,7 +84,7 @@ pub(crate) struct ModuleAddresses {
 }
 
 impl ModuleAddresses {
-    /// Resolves an index in WebAssembly import-then-definition order.
+    /// Looks up a module index. Imports come first.
     #[inline]
     pub(crate) fn get(&self, index: Addr) -> Option<Addr> {
         let imported = self.imports.len();

@@ -2,7 +2,7 @@ use super::num;
 use super::stack::{CallFrame, ValueStack};
 use crate::store::Globals;
 use crate::{Error, Result, Store, WasmValue, interpreter::simd::Value128};
-use tinywasm_types::{BinOp, CmpOp, FloatCmpOp, GlobalAddr, LocalAddr, WasmType};
+use tinywasm_types::{BinOp, CmpOp, FloatCmpOp, GlobalAddr, LocalAddr, StorageType, WasmType};
 
 pub(crate) type Value32 = u32;
 pub(crate) type Value64 = u64;
@@ -104,6 +104,24 @@ pub(crate) enum RuntimeValue {
 }
 
 impl RuntimeValue {
+    /// Returns the reference if this is a reference value.
+    pub(crate) fn as_reference(&self) -> Option<ValueRef> {
+        match self {
+            Self::ValueRef(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Truncates integers for packed fields.
+    #[inline]
+    pub(crate) fn pack(self, storage: StorageType) -> Self {
+        match (storage, self) {
+            (StorageType::I8, Self::Value32(value)) => Self::Value32(value as u8 as u32),
+            (StorageType::I16, Self::Value32(value)) => Self::Value32(value as u16 as u32),
+            _ => self,
+        }
+    }
+
     #[inline]
     pub(crate) fn into_wasm(self, store: &mut Store, ty: WasmType) -> Result<WasmValue> {
         Ok(match (self, ty) {

@@ -14,21 +14,12 @@ fn resolve<T: Copy>(items: &[T], index: u32, kind: &str) -> Result<T> {
 
 fn pop_value(stack: &mut Vec<RuntimeValue>, storage: StorageType) -> Result<RuntimeValue> {
     let value = stack.pop().ok_or_else(|| Error::other("const stack underflow"))?;
-    match (storage, value) {
-        (StorageType::I8, RuntimeValue::Value32(value)) => Ok(RuntimeValue::Value32(value as u8 as u32)),
-        (StorageType::I16, RuntimeValue::Value32(value)) => Ok(RuntimeValue::Value32(value as u16 as u32)),
-        (StorageType::Value(WasmType::I32 | WasmType::F32), value @ RuntimeValue::Value32(_))
-        | (StorageType::Value(WasmType::I64 | WasmType::F64), value @ RuntimeValue::Value64(_))
-        | (StorageType::Value(WasmType::V128), value @ RuntimeValue::Value128(_))
-        | (StorageType::Value(WasmType::Ref(_)), value @ RuntimeValue::ValueRef(_)) => Ok(value),
+    match (storage.unpacked(), value) {
+        (WasmType::I32 | WasmType::F32, RuntimeValue::Value32(_))
+        | (WasmType::I64 | WasmType::F64, RuntimeValue::Value64(_))
+        | (WasmType::V128, RuntimeValue::Value128(_))
+        | (WasmType::Ref(_), RuntimeValue::ValueRef(_)) => Ok(value.pack(storage)),
         _ => Err(Error::other("type mismatch in GC constant")),
-    }
-}
-
-fn value_ref(value: &RuntimeValue) -> Option<ValueRef> {
-    match value {
-        RuntimeValue::ValueRef(value) => Some(*value),
-        _ => None,
     }
 }
 
@@ -38,7 +29,7 @@ fn alloc_object(
     type_addr: TypeAddr,
     values: Vec<RuntimeValue>,
 ) -> Result<()> {
-    let roots = stack.iter().filter_map(value_ref);
+    let roots = stack.iter().filter_map(RuntimeValue::as_reference);
     let reference = state.alloc_gc_object(type_addr, values, roots)?;
     stack.push(RuntimeValue::ValueRef(reference));
     Ok(())
@@ -87,7 +78,7 @@ fn simple_const(
     Ok(Some(value))
 }
 
-/// Evaluates a module initializer, without allocating a stack for simple constants.
+/// Evaluates a module initializer. Simple constants don't need a stack.
 #[inline]
 pub(super) fn eval_const(
     state: &mut State,
@@ -123,12 +114,9 @@ pub(super) fn eval_const(
             }
             StructNew(type_index) | StructNewDefault(type_index) => {
                 let type_addr = resolve(type_addrs, *type_index, "type")?;
-                let fields = &state
-                    .get_type(type_addr)
-                    .as_struct()
-                    .ok_or_else(|| Error::other("GC constant type is not a struct"))?
-                    .fields;
-                let mut values = state.reserve_gc_values(type_addr, fields.len())?;
+                let ty = state.get_type(type_addr);
+                let fields = &ty.as_struct().ok_or_else(|| Error::other("GC constant type is not a struct"))?.fields;
+                let mut values = state.gc.reserve_values(fields.len(), ty.composite.has_reference_fields())?;
                 if matches!(instruction, StructNewDefault(_)) {
                     values.extend(fields.iter().map(|field| default_value(field.storage)));
                 } else {
@@ -150,7 +138,7 @@ pub(super) fn eval_const(
                 let Some(RuntimeValue::Value32(len)) = stack.pop() else {
                     return Err(Error::other("type mismatch in const array length"));
                 };
-                state.gc.check_allocation(len as usize, state.gc_type_has_references(type_addr))?;
+                state.gc.check_allocation(len as usize, storage.is_reference())?;
                 let value = if matches!(instruction, ArrayNewDefault(_)) {
                     default_value(storage)
                 } else {
@@ -169,7 +157,7 @@ pub(super) fn eval_const(
                     .ok_or_else(|| Error::other("GC constant type is not an array"))?
                     .field
                     .storage;
-                let mut values = state.reserve_gc_values(type_addr, *len as usize)?;
+                let mut values = state.gc.reserve_values(*len as usize, storage.is_reference())?;
                 for _ in 0..*len {
                     values.push(pop_value(&mut stack, storage)?);
                 }

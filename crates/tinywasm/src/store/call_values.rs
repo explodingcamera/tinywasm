@@ -77,7 +77,7 @@ impl Store {
         Ok(CallValueIter { store: self, type_addr, types, index, position: 0, len, scalars })
     }
 
-    /// Validates call values, optionally retaining the last scalar in each lane outside the stack.
+    /// Validates call values and can keep the last scalar in each lane off the stack.
     pub(crate) fn push_call_values<const RESULTS: bool, const CACHE_SCALARS: bool>(
         &mut self,
         type_addr: TypeAddr,

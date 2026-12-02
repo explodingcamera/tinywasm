@@ -74,6 +74,15 @@ pub enum CompositeType {
 }
 
 impl CompositeType {
+    /// Returns whether any struct field or array element stores a reference.
+    pub fn has_reference_fields(&self) -> bool {
+        match self {
+            Self::Struct(ty) => ty.fields.iter().any(|field| field.storage.is_reference()),
+            Self::Array(ty) => ty.field.storage.is_reference(),
+            Self::Func(_) => false,
+        }
+    }
+
     #[inline]
     pub const fn as_func(&self) -> Option<&FuncType> {
         match self {
@@ -178,6 +187,12 @@ pub enum StorageType {
 }
 
 impl StorageType {
+    /// Returns whether this field stores a reference value.
+    #[inline]
+    pub const fn is_reference(self) -> bool {
+        matches!(self, Self::Value(WasmType::Ref(_)))
+    }
+
     /// Returns the unpacked WebAssembly value type used on the stack.
     pub const fn unpacked(self) -> WasmType {
         match self {

@@ -8,18 +8,16 @@ use crate::interpreter::stack::ValueStack;
 use crate::interpreter::{InternalValue, RuntimeValue, Value128, ValueRef};
 
 pub(crate) use crate::collections::{AllocError, Arena, Handle, Trace};
-pub(crate) use object::{GcHeap, GcObjectKind};
+pub(crate) use object::{GcHeap, GcObject};
 pub(crate) use roots::Roots;
 
 /// Returns the zero value for a GC field or array element.
 pub(crate) fn default_value(storage: StorageType) -> RuntimeValue {
-    match storage {
-        StorageType::I8 | StorageType::I16 | StorageType::Value(WasmType::I32 | WasmType::F32) => {
-            RuntimeValue::Value32(0)
-        }
-        StorageType::Value(WasmType::I64 | WasmType::F64) => RuntimeValue::Value64(0),
-        StorageType::Value(WasmType::V128) => RuntimeValue::Value128(Value128([0; 16])),
-        StorageType::Value(WasmType::Ref(_)) => RuntimeValue::ValueRef(ValueRef::NULL),
+    match storage.unpacked() {
+        WasmType::I32 | WasmType::F32 => RuntimeValue::Value32(0),
+        WasmType::I64 | WasmType::F64 => RuntimeValue::Value64(0),
+        WasmType::V128 => RuntimeValue::Value128(Value128([0; 16])),
+        WasmType::Ref(_) => RuntimeValue::ValueRef(ValueRef::NULL),
     }
 }
 
@@ -50,7 +48,7 @@ pub(crate) fn push_value(stack: &mut ValueStack, value: RuntimeValue, storage: S
     stack.push_reserved(value)
 }
 
-/// Checks a segment range and returns its decoded numeric elements.
+/// Checks a data segment range and iterates over its numeric elements.
 pub(crate) fn data_values(
     storage: StorageType,
     data: &[u8],

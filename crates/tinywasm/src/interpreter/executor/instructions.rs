@@ -113,7 +113,7 @@ macro_rules! execute_instruction {
 }
 
 // This list is the single source for stable instruction stepping and nightly tail handlers.
-// Keep it in Instruction enum order, including the section headings.
+// Match the order and headings in `Instruction`.
 // Explicit loop forms run their own fuel-checked loop, ordinary branches need no self-edge check.
 #[rustfmt::skip]
 macro_rules! instruction_handlers {
@@ -268,8 +268,8 @@ macro_rules! instruction_handlers {
             ArrayNew(ty) => executor.exec_array_new(*ty, false)?,
             ArrayNewDefault(ty) => executor.exec_array_new(*ty, true)?,
             ArrayNewFixed(idx) => executor.exec_array_new_fixed(*idx)?,
-            ArrayNewData(idx) => executor.exec_array_new_data(*idx)?,
-            ArrayNewElem(idx) => executor.exec_array_new_elem(*idx)?,
+            ArrayNewData(idx) => executor.exec_array_from_data::<false>(*idx)?,
+            ArrayNewElem(idx) => executor.exec_array_from_elem::<false>(*idx)?,
             ArrayGet(ty) => executor.exec_array_get(*ty, None)?,
             ArrayGetS(ty) => executor.exec_array_get(*ty, Some(true))?,
             ArrayGetU(ty) => executor.exec_array_get(*ty, Some(false))?,
@@ -277,8 +277,8 @@ macro_rules! instruction_handlers {
             ArrayLen => executor.exec_array_len()?,
             ArrayFill(ty) => executor.exec_array_fill(*ty)?,
             ArrayCopy(idx) => executor.exec_array_copy(*idx)?,
-            ArrayInitData(idx) => executor.exec_array_init_data(*idx)?,
-            ArrayInitElem(idx) => executor.exec_array_init_elem(*idx)?,
+            ArrayInitData(idx) => executor.exec_array_from_data::<true>(*idx)?,
+            ArrayInitElem(idx) => executor.exec_array_from_elem::<true>(*idx)?,
             RefI31 => exec_op!(executor; unary i32 => ValueRef, |v| ValueRef::from_i31(v)),
             I31GetS => exec_op!(executor; unary ValueRef => i32, |v| {
                 if v.is_null() { cold!(Err(Trap::NullI31Reference)) }

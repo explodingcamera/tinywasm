@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::mem::size_of;
+use core::ops::Range;
 
 use tinywasm_types::{TagAddr, TypeAddr};
 
@@ -11,13 +12,37 @@ use crate::{ResourceLimiter, Trap};
 use super::{AllocError, Arena, Handle, Trace};
 
 pub(crate) struct GcObject {
-    pub(crate) kind: GcObjectKind,
+    kind: GcObjectKind,
     pub(crate) values: Box<[RuntimeValue]>,
     references: Option<Box<[Option<Handle>]>>,
 }
 
+impl GcObject {
+    /// Returns the canonical type of a struct or array.
+    pub(crate) fn composite_type(&self) -> Result<TypeAddr, Trap> {
+        match self.kind {
+            GcObjectKind::Composite(ty) => Ok(ty),
+            GcObjectKind::Exception(_) => Err(Trap::InvalidReference),
+        }
+    }
+
+    /// Returns an exception's tag address.
+    pub(crate) fn exception_tag(&self) -> Result<TagAddr, Trap> {
+        match self.kind {
+            GcObjectKind::Exception(tag) => Ok(tag),
+            GcObjectKind::Composite(_) => Err(Trap::InvalidReference),
+        }
+    }
+
+    /// Validates an array range, including zero-length ranges at the end.
+    pub(crate) fn array_range(&self, start: usize, len: usize) -> Result<Range<usize>, Trap> {
+        let end = start.checked_add(len).filter(|&end| end <= self.values.len()).ok_or(Trap::ArrayOutOfBounds)?;
+        Ok(start..end)
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(crate) enum GcObjectKind {
+enum GcObjectKind {
     Composite(TypeAddr),
     Exception(TagAddr),
 }
@@ -56,7 +81,7 @@ impl GcHeap {
 
     #[inline]
     /// Resolves a compact reference to its generation-checked arena handle.
-    pub(crate) fn handle(&self, value: ValueRef) -> Option<Handle> {
+    fn handle(&self, value: ValueRef) -> Option<Handle> {
         Self::lookup(&self.directory, value)
     }
 
@@ -75,7 +100,14 @@ impl GcHeap {
 
     #[inline]
     pub(crate) fn get(&self, value: ValueRef) -> Option<&GcObject> {
-        self.objects.get(self.handle(value)?)
+        self.resolve(value).map(|(_, object)| object)
+    }
+
+    /// Looks up a live object and its handle.
+    #[inline]
+    pub(crate) fn resolve(&self, value: ValueRef) -> Option<(Handle, &GcObject)> {
+        let handle = self.handle(value)?;
+        Some((handle, self.objects.get(handle)?))
     }
 
     #[inline]
@@ -83,9 +115,12 @@ impl GcHeap {
         self.objects.get(handle)
     }
 
+    fn value_size(trace_references: bool) -> usize {
+        size_of::<RuntimeValue>() + if trace_references { size_of::<Option<Handle>>() } else { 0 }
+    }
+
     pub(crate) fn check_allocation(&self, value_count: usize, trace_references: bool) -> Result<(), Trap> {
-        let element_size = size_of::<RuntimeValue>() + if trace_references { size_of::<Option<Handle>>() } else { 0 };
-        let out_of_line_bytes = value_count.checked_mul(element_size).ok_or(Trap::OutOfMemory)?;
+        let out_of_line_bytes = value_count.checked_mul(Self::value_size(trace_references)).ok_or(Trap::OutOfMemory)?;
         let allocation_size = Arena::<GcObject>::allocation_size(out_of_line_bytes).ok_or(Trap::OutOfMemory)?;
         let desired = self.objects.allocated_bytes.checked_add(allocation_size).ok_or(Trap::OutOfMemory)?;
         if let Some(limiter) = &self.resource_limiter
@@ -96,6 +131,14 @@ impl GcHeap {
         Ok(())
     }
 
+    /// Checks the GC limit and reserves space for `len` values.
+    pub(crate) fn reserve_values(&self, len: usize, trace_references: bool) -> Result<Vec<RuntimeValue>, Trap> {
+        self.check_allocation(len, trace_references)?;
+        let mut values = Vec::new();
+        cold_err!(values.try_reserve_exact(len)).map_err(|_| Trap::OutOfMemory)?;
+        Ok(values)
+    }
+
     /// Allocates an object and returns its compact runtime reference.
     pub(crate) fn alloc(
         &mut self,
@@ -103,7 +146,7 @@ impl GcHeap {
         values: Vec<RuntimeValue>,
         trace_references: bool,
     ) -> Result<ValueRef, Trap> {
-        self.alloc_kind(GcObjectKind::Composite(type_addr), values, trace_references, None)
+        self.alloc_kind(GcObjectKind::Composite(type_addr), values, trace_references, |_| true)
     }
 
     /// Allocates an exception and traces references in its payload.
@@ -111,9 +154,9 @@ impl GcHeap {
         &mut self,
         tag_addr: TagAddr,
         payload: Vec<RuntimeValue>,
-        trace_fields: &[bool],
+        trace_field: impl Fn(usize) -> bool,
     ) -> Result<ValueRef, Trap> {
-        self.alloc_kind(GcObjectKind::Exception(tag_addr), payload, true, Some(trace_fields))
+        self.alloc_kind(GcObjectKind::Exception(tag_addr), payload, true, trace_field)
     }
 
     fn alloc_kind(
@@ -121,10 +164,10 @@ impl GcHeap {
         kind: GcObjectKind,
         values: Vec<RuntimeValue>,
         trace_references: bool,
-        trace_fields: Option<&[bool]>,
+        trace_field: impl Fn(usize) -> bool,
     ) -> Result<ValueRef, Trap> {
-        let element_size = size_of::<RuntimeValue>() + if trace_references { size_of::<Option<Handle>>() } else { 0 };
-        let out_of_line_bytes = values.len().checked_mul(element_size).ok_or(Trap::OutOfMemory)?;
+        let out_of_line_bytes =
+            values.len().checked_mul(Self::value_size(trace_references)).ok_or(Trap::OutOfMemory)?;
         if self.next_key >= 1 << 30 {
             return Err(Trap::OutOfMemory);
         }
@@ -134,7 +177,7 @@ impl GcHeap {
             let mut references = Vec::new();
             references.try_reserve_exact(values.len()).map_err(|_| Trap::OutOfMemory)?;
             references.extend(values.iter().enumerate().map(|(index, value)| match value {
-                RuntimeValue::ValueRef(value) if trace_fields.is_none_or(|fields| fields[index]) => self.handle(*value),
+                RuntimeValue::ValueRef(value) if trace_field(index) => self.handle(*value),
                 _ => None,
             }));
             Some(references.into_boxed_slice())
@@ -182,7 +225,7 @@ impl GcHeap {
     }
 
     /// Fills a contiguous range and updates its traced references.
-    pub(crate) fn fill(&mut self, object: Handle, range: core::ops::Range<usize>, value: RuntimeValue) -> Option<()> {
+    pub(crate) fn fill(&mut self, object: Handle, range: Range<usize>, value: RuntimeValue) -> Option<()> {
         let reference = Self::traced_handle(&self.directory, value);
         let object = self.objects.get_mut(object)?;
         object.values.get_mut(range.clone())?.fill(value);
@@ -193,8 +236,7 @@ impl GcHeap {
     }
 
     pub(crate) fn should_collect(&self, value_count: usize, trace_references: bool) -> bool {
-        let element_size = size_of::<RuntimeValue>() + if trace_references { size_of::<Option<Handle>>() } else { 0 };
-        self.objects.should_collect(value_count.saturating_mul(element_size))
+        self.objects.should_collect(value_count.saturating_mul(Self::value_size(trace_references)))
     }
 
     /// Reclaims objects unreachable from runtime roots.
@@ -206,23 +248,16 @@ impl GcHeap {
         Ok(())
     }
 
-    pub(crate) fn copy_within(&mut self, object: Handle, src: core::ops::Range<usize>, dst: usize) -> Option<()> {
-        let object = self.objects.get_mut(object)?;
-        object.values.copy_within(src.clone(), dst);
-        if let Some(references) = &mut object.references {
-            references.copy_within(src, dst);
+    /// Copies a checked array range, allowing overlapping ranges in the same object.
+    pub(crate) fn copy(&mut self, src: Handle, src_range: Range<usize>, dst: Handle, dst_index: usize) -> Option<()> {
+        if src == dst {
+            let object = self.objects.get_mut(src)?;
+            object.values.copy_within(src_range.clone(), dst_index);
+            if let Some(references) = &mut object.references {
+                references.copy_within(src_range, dst_index);
+            }
+            return Some(());
         }
-        Some(())
-    }
-
-    /// Copies values and tracing metadata between two distinct objects.
-    pub(crate) fn copy_between(
-        &mut self,
-        src: Handle,
-        src_range: core::ops::Range<usize>,
-        dst: Handle,
-        dst_index: usize,
-    ) -> Option<()> {
         let (src, dst) = self.objects.get_disjoint_mut(src, dst)?;
         let src_values = src.values.get(src_range.clone())?;
         let dst_end = dst_index.checked_add(src_values.len())?;
@@ -277,13 +312,17 @@ mod tests {
     }
 
     #[test]
-    fn exception_payload_traces_managed_objects() {
+    fn exception_payload_traces_only_managed_fields() {
         let mut heap = GcHeap::default();
         let payload = heap.alloc(0, Vec::new(), false).unwrap();
-        let exception = heap.alloc_exception(0, alloc::vec![RuntimeValue::ValueRef(payload)], &[true]).unwrap();
+        let colliding_key = heap.alloc(0, Vec::new(), false).unwrap();
+        // The funcref in slot 0 has the same bits as `colliding_key`.
+        let fields = alloc::vec![RuntimeValue::ValueRef(colliding_key), RuntimeValue::ValueRef(payload)];
+        let exception = heap.alloc_exception(0, fields, |index| index == 1).unwrap();
 
         heap.collect([exception]).unwrap();
         assert!(heap.get(payload).is_some());
+        assert!(heap.get(colliding_key).is_none());
 
         heap.collect([]).unwrap();
         assert!(heap.get(exception).is_none());

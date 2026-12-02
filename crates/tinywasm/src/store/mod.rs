@@ -32,7 +32,7 @@ pub(crate) const SHARED_MEM_BIT: MemAddr = 1 << 31;
 
 pub(crate) use call_values::FuncValueTypes;
 use const_expr::eval_const;
-pub(crate) use gc::{GcObjectKind, Handle as GcHandle, data_values, default_value, pop_value, push_value};
+pub(crate) use gc::{GcObject, Handle as GcHandle, data_values, default_value, pop_value, push_value};
 pub(crate) use memory::{MemValue, MemoryInstance, memory_oob};
 #[cfg(feature = "std")]
 pub use memory::{MemoryShared, MemorySharedGuard};
@@ -291,9 +291,7 @@ impl Store {
     }
 
     pub(crate) fn root_exception(&mut self, value: ValueRef) -> Result<ExnRef> {
-        if !matches!(self.state.gc.get(value).map(|object| object.kind), Some(gc::GcObjectKind::Exception(_))) {
-            return Err(Trap::InvalidReference.into());
-        }
+        self.state.gc.get(value).ok_or(Trap::InvalidReference)?.exception_tag()?;
         self.root_reference(value, ReferentKind::Exception)
     }
 
@@ -330,13 +328,11 @@ impl Store {
         } else if value.is_host_any() {
             ReferentKind::HostExtern
         } else {
-            match self.state.gc.get(value).map(|object| object.kind) {
-                Some(gc::GcObjectKind::Composite(type_addr)) => match &self.state.get_type(type_addr).composite {
-                    CompositeType::Struct(_) => ReferentKind::Struct,
-                    CompositeType::Array(_) => ReferentKind::Array,
-                    CompositeType::Func(_) => return Err(Trap::InvalidReference.into()),
-                },
-                _ => return Err(Trap::InvalidReference.into()),
+            let type_addr = self.state.gc.get(value).ok_or(Trap::InvalidReference)?.composite_type()?;
+            match &self.state.get_type(type_addr).composite {
+                CompositeType::Struct(_) => ReferentKind::Struct,
+                CompositeType::Array(_) => ReferentKind::Array,
+                CompositeType::Func(_) => return Err(Trap::InvalidReference.into()),
             }
         };
         if ty.is_extern() {

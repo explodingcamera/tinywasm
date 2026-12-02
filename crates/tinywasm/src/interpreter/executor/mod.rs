@@ -530,19 +530,10 @@ impl<'store> Executor<'store> {
     fn create_exception(&mut self, tag_index: TagAddr) -> Result<ValueRef, Trap> {
         let tag_addr = self.module.resolve_tag_addr(tag_index);
         let type_addr = self.state.get_tag(tag_addr).type_addr;
-        let payload_len = self.state.get_canonical_func_type(type_addr).params().len();
-        self.state.gc.check_allocation(payload_len, true)?;
-        let mut payload = Vec::new();
-        cold_err!(payload.try_reserve_exact(payload_len)).map_err(|_| Trap::OutOfMemory)?;
-        let value_stack = &mut self.value_stack;
-        for index in (0..payload_len).rev() {
-            let ty = self.state.get_canonical_func_type(type_addr).params()[index];
-            payload.push(match ty {
-                WasmType::I32 | WasmType::F32 => RuntimeValue::Value32(Value32::stack_pop(value_stack)),
-                WasmType::I64 | WasmType::F64 => RuntimeValue::Value64(Value64::stack_pop(value_stack)),
-                WasmType::V128 => RuntimeValue::Value128(Value128::stack_pop(value_stack)),
-                WasmType::Ref(_) => RuntimeValue::ValueRef(ValueRef::stack_pop(value_stack)),
-            });
+        let params = self.state.get_canonical_func_type(type_addr).params();
+        let mut payload = self.state.gc.reserve_values(params.len(), true)?;
+        for &ty in params.iter().rev() {
+            payload.push(pop_value(&mut self.value_stack, StorageType::Value(ty)));
         }
         payload.reverse();
         let roots = self.value_stack.stack_32.as_slice().iter().copied().map(ValueRef::from_raw);
@@ -609,9 +600,7 @@ impl<'store> Executor<'store> {
 
     fn dispatch_exception(&mut self, exception: ValueRef, mut protected_ip: usize) -> Result<Option<ExecFlow>, Trap> {
         let object = self.state.gc.get(exception).ok_or(Trap::InvalidReference)?;
-        let crate::store::GcObjectKind::Exception(tag_addr) = object.kind else {
-            return Err(Trap::InvalidReference);
-        };
+        let tag_addr = object.exception_tag()?;
         loop {
             if let Some(catch) = self.matching_catch(protected_ip, tag_addr) {
                 let (landing_pad, base, with_ref, include_payload) = match catch {
@@ -1024,7 +1013,7 @@ impl<'store> Executor<'store> {
         self.load_memory(self.mem0, address as usize, u64::from(offset))
     }
 
-    // Both helpers take a resolved store address and a base that's already been read.
+    // Load/store helpers take a store address and a base byte offset.
     #[inline(always)]
     fn load_memory<T: MemValue<N>, const N: usize>(
         &mut self,
@@ -1213,8 +1202,9 @@ impl<'store> Executor<'store> {
 
     fn exec_struct_new(&mut self, type_index: TypeAddr, default: bool) -> Result<(), Trap> {
         let type_addr = self.module.resolve_type_addr(type_index);
-        let fields = &self.state.get_type(type_addr).as_struct().expect("validated struct.new type").fields;
-        let mut values = self.state.reserve_gc_values(type_addr, fields.len())?;
+        let ty = self.state.get_type(type_addr);
+        let fields = &ty.as_struct().expect("validated struct.new type").fields;
+        let mut values = self.state.gc.reserve_values(fields.len(), ty.composite.has_reference_fields())?;
         if default {
             values.extend(fields.iter().map(|field| default_value(field.storage)));
         } else {
@@ -1235,8 +1225,7 @@ impl<'store> Executor<'store> {
         let storage = self.state.get_type(type_addr).as_struct().expect("validated struct.get type").fields
             [field_index as usize]
             .storage;
-        let object = self.state.gc_object(reference, type_addr)?;
-        let object = self.state.gc.get_handle(object).ok_or(Trap::InvalidReference)?;
+        let (_, object) = self.state.gc_object(reference, type_addr)?;
         let value = *object.values.get(field_index as usize).expect("validated struct field index");
         push_value(&mut self.value_stack, value, storage, signed);
         Ok(())
@@ -1252,7 +1241,7 @@ impl<'store> Executor<'store> {
             .storage;
         let value = pop_value(&mut self.value_stack, storage);
         let reference = ValueRef::stack_pop(&mut self.value_stack);
-        let object = self.state.gc_object(reference, type_addr)?;
+        let (object, _) = self.state.gc_object(reference, type_addr)?;
         self.state.gc.set(object, field_index as usize, value).expect("live struct field");
         Ok(())
     }
@@ -1261,7 +1250,7 @@ impl<'store> Executor<'store> {
         let type_addr = self.module.resolve_type_addr(type_index);
         let storage = self.state.get_type(type_addr).as_array().expect("validated array.new type").field.storage;
         let len = u32::stack_pop(&mut self.value_stack) as usize;
-        self.state.gc.check_allocation(len, self.state.gc_type_has_references(type_addr))?;
+        self.state.gc.check_allocation(len, storage.is_reference())?;
         let value = if default { default_value(storage) } else { pop_value(&mut self.value_stack, storage) };
         let mut values = Vec::new();
         cold_err!(values.try_reserve_exact(len)).map_err(|_| Trap::OutOfMemory)?;
@@ -1274,11 +1263,11 @@ impl<'store> Executor<'store> {
         let type_index = operand.a();
         let len = operand.b();
         let type_addr = self.module.resolve_type_addr(type_index);
-        let arr_type = self.state.get_type(type_addr).as_array().expect("validated array.new_fixed type");
+        let storage = self.state.get_type(type_addr).as_array().expect("validated array.new_fixed type").field.storage;
         let len = len as usize;
-        let mut values = self.state.reserve_gc_values(type_addr, len)?;
+        let mut values = self.state.gc.reserve_values(len, storage.is_reference())?;
         for _ in 0..len {
-            values.push(pop_value(&mut self.value_stack, arr_type.field.storage));
+            values.push(pop_value(&mut self.value_stack, storage));
         }
         values.reverse();
         self.push_gc_object(type_addr, values)
@@ -1289,8 +1278,7 @@ impl<'store> Executor<'store> {
         let reference = ValueRef::stack_pop(&mut self.value_stack);
         let type_addr = self.module.resolve_type_addr(type_index);
         let storage = self.state.get_type(type_addr).as_array().expect("validated array.get type").field.storage;
-        let object = self.state.gc_object(reference, type_addr)?;
-        let object = self.state.gc.get_handle(object).ok_or(Trap::InvalidReference)?;
+        let (_, object) = self.state.gc_object(reference, type_addr)?;
         let value = *object.values.get(index).ok_or(Trap::ArrayOutOfBounds)?;
         push_value(&mut self.value_stack, value, storage, signed);
         Ok(())
@@ -1302,7 +1290,7 @@ impl<'store> Executor<'store> {
         let value = pop_value(&mut self.value_stack, storage);
         let index = u32::stack_pop(&mut self.value_stack) as usize;
         let reference = ValueRef::stack_pop(&mut self.value_stack);
-        let object = self.state.gc_object(reference, type_addr)?;
+        let (object, _) = self.state.gc_object(reference, type_addr)?;
         self.state.gc.set(object, index, value).ok_or(Trap::ArrayOutOfBounds)
     }
 
@@ -1312,10 +1300,7 @@ impl<'store> Executor<'store> {
             return Err(Trap::NullArrayReference);
         }
         let object = self.state.gc.get(reference).ok_or(Trap::InvalidReference)?;
-        let crate::store::GcObjectKind::Composite(type_addr) = object.kind else {
-            return Err(Trap::InvalidReference);
-        };
-        if self.state.get_type(type_addr).as_array().is_none() {
+        if self.state.get_type(object.composite_type()?).as_array().is_none() {
             return Err(Trap::InvalidReference);
         }
         i32::stack_push(&mut self.value_stack, object.values.len() as i32);
@@ -1329,97 +1314,65 @@ impl<'store> Executor<'store> {
         let value = pop_value(&mut self.value_stack, storage);
         let index = u32::stack_pop(&mut self.value_stack) as usize;
         let reference = ValueRef::stack_pop(&mut self.value_stack);
-        let object = self.state.gc_object(reference, type_addr)?;
-        let object_ref = self.state.gc.get_handle(object).ok_or(Trap::InvalidReference)?;
-        let end = index.checked_add(len).filter(|end| *end <= object_ref.values.len()).ok_or(Trap::ArrayOutOfBounds)?;
-        self.state.gc.fill(object, index..end, value).expect("live array range");
+        let (handle, object) = self.state.gc_object(reference, type_addr)?;
+        let range = object.array_range(index, len)?;
+        self.state.gc.fill(handle, range, value).expect("live array range");
         Ok(())
     }
 
     fn exec_array_copy(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
         let operand = index.resolve(&self.func.data);
-        let dst_type = operand.a();
-        let src_type = operand.b();
         let len = u32::stack_pop(&mut self.value_stack) as usize;
         let src_index = u32::stack_pop(&mut self.value_stack) as usize;
         let src = ValueRef::stack_pop(&mut self.value_stack);
         let dst_index = u32::stack_pop(&mut self.value_stack) as usize;
         let dst = ValueRef::stack_pop(&mut self.value_stack);
-        let dst_type = self.module.resolve_type_addr(dst_type);
-        let src_type = self.module.resolve_type_addr(src_type);
-        let dst_handle = self.state.gc_object(dst, dst_type)?;
-        let dst_len = self.state.gc.get_handle(dst_handle).expect("validated array").values.len();
-        let src_handle = self.state.gc_object(src, src_type)?;
-        let src_object = self.state.gc.get_handle(src_handle).expect("validated array");
-        let src_end =
-            src_index.checked_add(len).filter(|end| *end <= src_object.values.len()).ok_or(Trap::ArrayOutOfBounds)?;
-        dst_index.checked_add(len).filter(|end| *end <= dst_len).ok_or(Trap::ArrayOutOfBounds)?;
-        if src_handle == dst_handle {
-            self.state.gc.copy_within(dst_handle, src_index..src_end, dst_index).expect("live array range");
-            return Ok(());
-        }
-        self.state.gc.copy_between(src_handle, src_index..src_end, dst_handle, dst_index).expect("live array ranges");
+        let dst_type = self.module.resolve_type_addr(operand.a());
+        let src_type = self.module.resolve_type_addr(operand.b());
+        let (dst_handle, dst) = self.state.gc_object(dst, dst_type)?;
+        let (src_handle, src) = self.state.gc_object(src, src_type)?;
+        let src_range = src.array_range(src_index, len)?;
+        dst.array_range(dst_index, len)?;
+        self.state.gc.copy(src_handle, src_range, dst_handle, dst_index).expect("live array ranges");
         Ok(())
     }
 
-    fn exec_array_new_data(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
+    fn exec_array_from_data<const INIT: bool>(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
         let operand = index.resolve(&self.func.data);
-        let type_index = operand.a();
-        let data_index = operand.b();
         let len = u32::stack_pop(&mut self.value_stack) as usize;
         let src = u32::stack_pop(&mut self.value_stack) as usize;
-        let type_addr = self.module.resolve_type_addr(type_index);
+        let type_addr = self.module.resolve_type_addr(operand.a());
+        // Check the destination before reading the segment for array.init_data.
+        let target = if INIT { Some(self.pop_array_init_target(type_addr, len)?) } else { None };
         let storage = self.state.get_type(type_addr).as_array().expect("validated array type").field.storage;
-        let data_addr = self.module.resolve_data_addr(data_index);
+        let data_addr = self.module.resolve_data_addr(operand.b());
         let data = self.state.data[data_addr as usize].data.as_deref().unwrap_or(&[]);
         let elements = data_values(storage, data, src, len)?;
-        let mut values = self.state.reserve_gc_values(type_addr, len)?;
+        if let Some((handle, dst)) = target {
+            self.state.gc.write_values(handle, dst, elements).expect("live array range");
+            return Ok(());
+        }
+        let mut values = self.state.gc.reserve_values(len, false)?;
         values.extend(elements);
         self.push_gc_object(type_addr, values)
     }
 
-    fn exec_array_new_elem(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
+    fn exec_array_from_elem<const INIT: bool>(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
         let operand = index.resolve(&self.func.data);
-        let type_index = operand.a();
-        let elem_index = operand.b();
         let len = u32::stack_pop(&mut self.value_stack) as usize;
         let src = u32::stack_pop(&mut self.value_stack) as usize;
-        let type_addr = self.module.resolve_type_addr(type_index);
-        let elem_addr = self.module.resolve_elem_addr(elem_index);
+        let type_addr = self.module.resolve_type_addr(operand.a());
+        let target = if INIT { Some(self.pop_array_init_target(type_addr, len)?) } else { None };
+        let elem_addr = self.module.resolve_elem_addr(operand.b());
         let items = self.state.elements[elem_addr as usize].items_range(src, len)?;
-        let mut values = self.state.reserve_gc_values(type_addr, len)?;
-        values.extend(items.iter().copied().map(RuntimeValue::ValueRef));
+        let elements = items.iter().copied().map(RuntimeValue::ValueRef);
+        if let Some((handle, dst)) = target {
+            self.state.gc.write_values(handle, dst, elements).expect("live array range");
+            return Ok(());
+        }
+        let mut values = self.state.gc.reserve_values(len, true)?;
+        values.extend(elements);
         self.push_gc_object(type_addr, values)
-    }
-
-    fn exec_array_init_data(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
-        let operand = index.resolve(&self.func.data);
-        let type_index = operand.a();
-        let data_index = operand.b();
-        let len = u32::stack_pop(&mut self.value_stack) as usize;
-        let src = u32::stack_pop(&mut self.value_stack) as usize;
-        let type_addr = self.module.resolve_type_addr(type_index);
-        let (object, dst) = self.pop_array_init_target(type_addr, len)?;
-        let storage = self.state.get_type(type_addr).as_array().expect("validated array type").field.storage;
-        let data = self.state.data[self.module.resolve_data_addr(data_index) as usize].data.as_deref().unwrap_or(&[]);
-        let values = data_values(storage, data, src, len)?;
-        self.state.gc.write_values(object, dst, values).expect("live array range");
-        Ok(())
-    }
-
-    fn exec_array_init_elem(&mut self, index: Operand64Idx<(u32, u32)>) -> Result<(), Trap> {
-        let operand = index.resolve(&self.func.data);
-        let type_index = operand.a();
-        let elem_index = operand.b();
-        let len = u32::stack_pop(&mut self.value_stack) as usize;
-        let src = u32::stack_pop(&mut self.value_stack) as usize;
-        let type_addr = self.module.resolve_type_addr(type_index);
-        let (object, dst) = self.pop_array_init_target(type_addr, len)?;
-        let elem_addr = self.module.resolve_elem_addr(elem_index);
-        let items = self.state.elements[elem_addr as usize].items_range(src, len)?;
-        let values = items.iter().copied().map(RuntimeValue::ValueRef);
-        self.state.gc.write_values(object, dst, values).expect("live array range");
-        Ok(())
     }
 
     fn pop_array_init_target(
@@ -1429,10 +1382,9 @@ impl<'store> Executor<'store> {
     ) -> Result<(crate::store::GcHandle, usize), Trap> {
         let dst = u32::stack_pop(&mut self.value_stack) as usize;
         let reference = ValueRef::stack_pop(&mut self.value_stack);
-        let object = self.state.gc_object(reference, type_addr)?;
-        let object_len = self.state.gc.get_handle(object).expect("validated array").values.len();
-        dst.checked_add(len).filter(|end| *end <= object_len).ok_or(Trap::ArrayOutOfBounds)?;
-        Ok((object, dst))
+        let (handle, object) = self.state.gc_object(reference, type_addr)?;
+        object.array_range(dst, len)?;
+        Ok((handle, dst))
     }
 
     fn exec_memory_size(&mut self, addr: u32) {
