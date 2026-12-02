@@ -103,11 +103,17 @@ impl CompositeType {
 ///
 /// See <https://webassembly.github.io/spec/core/syntax/types.html#function-types>
 #[derive(Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
 pub struct FuncType {
     data: Shared<[WasmType]>,
     param_count: u16,
+}
+
+#[cfg(feature = "debug")]
+impl core::fmt::Debug for FuncType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FuncType").field("params", &self.params()).field("results", &self.results()).finish()
+    }
 }
 
 impl FuncType {

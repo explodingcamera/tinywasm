@@ -1,4 +1,4 @@
-use tinywasm_cli::wast_runner::WastRunner;
+use tinywasm_cli::wast::WastRunner;
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     let Some(input) = std::env::args().nth(1) else {

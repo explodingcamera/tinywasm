@@ -11,8 +11,8 @@ keywords = ["cli", "runtime", "tinywasm", "wasm", "webassembly"]
 categories = ["command-line-utilities", "wasm"]
 
 [features]
-default = ["wast", "wat"]
-tests = ["dep:serde", "dep:serde_json", "dep:wasm-testsuite", "wast"]
+default = ["log", "wat"]
+log = ["dep:env_logger", "dep:log", "tinywasm/log"]
 wast = ["dep:wast"]
 wat = ["dep:wat"]
 
@@ -25,30 +25,23 @@ name = "tinywasm"
 path = "src/bin.rs"
 
 [dependencies]
-anstream = { version = "1.0" }
-anyhow.workspace = true
-clap = { version = "4.6", features = ["derive"] }
-clap_complete = "4.6"
-log.workspace = true
+bpaf = { version = "0.9", features = ["autocomplete", "bright-color"] }
 owo-colors = { workspace = true }
-pretty_env_logger.workspace = true
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+
+env_logger = { version = "0.11", default-features = false, optional = true }
+log = { workspace = true, optional = true }
+supports-color = "3"
+
 tinywasm = { workspace = true, features = [
-  "canonicalize-nans",
   "debug",
   "full",
   "guest-debug",
-  "log",
   "std",
 ] }
-wasm-testsuite = { workspace = true, optional = true }
 wast = { workspace = true, optional = true }
 wat = { workspace = true, optional = true }
 
 [dev-dependencies]
-assert_cmd = "2.2"
-predicates = "3.1"
 tempfile = "3.27"
 
 [lints]

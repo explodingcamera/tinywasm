@@ -144,7 +144,7 @@ tinywasm-parser = { workspace = true, optional = true }
 tinywasm-types = { workspace = true }
 
 [dev-dependencies]
-tinywasm-cli = { path = "../cli", features = ["tests", "wat"] }
+tinywasm-cli = { path = "../cli", features = ["wast"] }
 wasm-testsuite.workspace = true
 wat.workspace = true
 

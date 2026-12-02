@@ -1,11 +1,8 @@
-use tinywasm_cli::testsuite::TestSuite;
+mod setup;
+
+use tinywasm_cli::error::CliError;
 use wasm_testsuite::data::{Proposal, proposal};
 
-fn main() -> Result<(), Box<dyn core::error::Error>> {
-    TestSuite::set_log_level(log::LevelFilter::Off);
-    let mut test_suite = TestSuite::new();
-
-    test_suite.run_files(proposal(&Proposal::GC))?;
-    test_suite.save_csv("./tests/generated/wasm-gc.csv", env!("CARGO_PKG_VERSION"))?;
-    test_suite.report_status()
+fn main() -> Result<(), CliError> {
+    setup::run(proposal(&Proposal::GC))
 }

@@ -1,9 +1,6 @@
-use anyhow::Result;
-use clap::Parser;
-use tinywasm_cli::{Cli, run_cli};
+use tinywasm_cli::cli::Cli;
+use tinywasm_cli::error::CliError;
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    pretty_env_logger::formatted_builder().filter_level(cli.log_level.into()).init();
-    run_cli(cli)
+fn main() -> Result<(), CliError> {
+    Cli::parse().run()
 }

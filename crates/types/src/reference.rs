@@ -45,11 +45,14 @@ pub struct RefType(u32);
 #[cfg(feature = "debug")]
 impl core::fmt::Debug for RefType {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.is_concrete() {
-            write!(f, "concrete({})", self.type_index().unwrap())
-        } else {
-            write!(f, "abstract({:?})", self.abstract_heap_type().unwrap())
+        let mut ty = f.debug_struct("RefType");
+        ty.field("nullable", &self.is_nullable());
+        match (self.type_index(), self.abstract_heap_type()) {
+            (Some(index), _) => ty.field("type_index", &index),
+            (_, Some(heap_type)) => ty.field("heap_type", &heap_type),
+            _ => ty.field("bits", &self.0),
         }
+        .finish()
     }
 }
 

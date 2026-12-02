@@ -291,6 +291,7 @@ pub struct ModuleImport<'a> {
 }
 
 /// Imported entity type.
+#[cfg_attr(feature = "debug", derive(Debug))]
 pub enum ImportType<'a> {
     /// Imported function type.
     Func(&'a FuncType),
@@ -305,6 +306,7 @@ pub enum ImportType<'a> {
 }
 
 /// Exported entity type.
+#[cfg_attr(feature = "debug", derive(Debug))]
 pub enum ExportType<'a> {
     /// Exported function type.
     Func(&'a FuncType),
