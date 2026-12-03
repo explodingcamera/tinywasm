@@ -16,7 +16,7 @@
 
 ```toml
 [dependencies]
-tinywasm = "0.12.0-beta.0"
+tinywasm = "0.12.0-beta.1"
 ```
 
 ## Usage
