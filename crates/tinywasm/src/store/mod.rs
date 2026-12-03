@@ -33,7 +33,7 @@ pub(crate) const SHARED_MEM_BIT: MemAddr = 1 << 31;
 pub(crate) use call_values::FuncValueTypes;
 use const_expr::eval_const;
 pub(crate) use gc::{GcObject, Handle as GcHandle, data_values, default_value, pop_value, push_value};
-pub(crate) use memory::{MemValue, MemoryInstance, memory_oob};
+pub(crate) use memory::{MemValue, MemoryInstance, MemoryStorage, memory_oob};
 #[cfg(feature = "std")]
 pub use memory::{MemoryShared, MemorySharedGuard};
 pub(crate) use state::State;

@@ -85,6 +85,17 @@ impl VecMemory {
         Ok(self.0[range].first_chunk_mut().unwrap_invariant())
     }
 
+    /// Borrows a fixed-width operand at a guest base plus offset.
+    #[inline(always)]
+    pub(crate) fn read_fixed_at_offset_mut<const N: usize>(
+        &mut self,
+        base: usize,
+        offset: u64,
+    ) -> Result<&mut [u8; N], Trap> {
+        let address = cold_err!(self.effective_addr::<N>(base, offset))?;
+        cold_err!(self.read_fixed_mut::<N>(address))
+    }
+
     /// Writes exactly `N` bytes from `bytes` at `addr`.
     #[inline(always)]
     pub(crate) fn write_fixed<const N: usize>(&mut self, addr: usize, bytes: &[u8; N]) -> Result<(), crate::Trap> {

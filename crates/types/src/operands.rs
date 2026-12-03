@@ -1,4 +1,4 @@
-use crate::{BinOp, LocalAddr, TypeAddr};
+use crate::{BinOp, LoadKind32, LocalAddr, TypeAddr};
 use core::marker::PhantomData;
 
 /// An index into the operand lane used by `T`.
@@ -280,6 +280,19 @@ pub struct MemoryLocalArg {
 pub struct MemoryLocalCompactArg {
     pub local: LocalAddr,
     pub offset: u16,
+}
+
+/// Inline operands for a wasm32 memory-zero load fused with a scalar operation.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct Mem0LoadBinOpArg {
+    pub offset: u16,
+    pub address: u8,
+    pub right: u8,
+    pub kind: LoadKind32,
+    pub op: BinOp,
 }
 
 /// A 32-bit operation with an inline local and full-width immediate.

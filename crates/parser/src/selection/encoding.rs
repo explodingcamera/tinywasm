@@ -2,13 +2,13 @@
 use crate::{Result, visit::FunctionDataBuilder};
 use tinywasm_types::{Instruction, Instruction::*, *};
 
-/// Returns an inline offset for a wasm32 memory-zero access.
-pub(super) fn inline_memory_offset(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<u16> {
+/// Returns the offset if it fits the inline field and the access uses wasm32 memory zero.
+pub(super) fn inline_memory_offset<T: TryFrom<u64>>(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<T> {
     let arg = data.operand128(memory.memory_arg_idx);
     if memory.address64 || arg.memory() != 0 {
         return None;
     }
-    u16::try_from(arg.offset()).ok()
+    T::try_from(arg.offset()).ok()
 }
 
 /// Selects a full-width scalar store without materializing either local.
@@ -38,6 +38,28 @@ pub(super) fn scalar_store_locals(
 /// Resolves and compacts a memory operand without allocating a pool entry.
 pub(super) fn compact_memory(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<Operand64<CompactMemoryOperand>> {
     Operand64::try_from_memory(data.operand128(memory.memory_arg_idx), memory.address64)
+}
+
+/// Fuses a local load with an operation against a local or the accumulator.
+pub(super) fn load_binop32(
+    data: &mut FunctionDataBuilder,
+    kind: LoadKind32,
+    op: BinOp,
+    load: MemoryLocalArg,
+    right: Option<u16>,
+) -> Result<Instruction> {
+    let memory = data.operand64(load.memory_arg_idx);
+    if memory.memory() == 0
+        && !memory.address64()
+        && let (Ok(offset), Ok(local)) = (u16::try_from(memory.offset()), u8::try_from(right.unwrap_or(0)))
+    {
+        let arg = Mem0LoadBinOpArg { offset, address: load.local1, right: local, kind, op };
+        return Ok(if right.is_some() { LoadLocalBinOpMem0(arg) } else { BinOpLoadLocalRhsMem0(arg) });
+    }
+
+    let operand = Operand64::<(u8, u16, u32)>::new(load.local1, right.unwrap_or(0), load.memory_arg_idx.index() as u32);
+    let packed = PackedOp::new((kind, op), data.push64(operand)?);
+    Ok(if right.is_some() { LoadLocalBinOp32(packed) } else { BinOpLoadLocalRhs32(packed) })
 }
 
 /// Encodes a memory operand with two small local indices.

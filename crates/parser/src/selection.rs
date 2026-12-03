@@ -86,11 +86,11 @@ families! {
             [I32AddLocalAndShl(PackedOp::new((shift & 31) as u8,
                 data.push64(Operand64::<(u16, u32)>::new(local, mask))?))],
         [load @ (I32LoadLocal(_) | I32LoadLocalCompact(_) | I32Load8SLocal(_) | I32Load8ULocal(_) | I32Load16SLocal(_) | I32Load16ULocal(_)), LocalGet32(right), _]
-            if (let Some((kind, arg)) = local_load32(data, load)?) => [LoadLocalBinOp32(PackedOp::new((kind, op),
-                data.push64(Operand64::<(u8, u16, u32)>::new(arg.local1, right, arg.memory_arg_idx.index() as u32))?))],
+            if (let Some((kind, arg)) = local_load32(data, load)?) =>
+            [load_binop32(data, kind, op, arg, Some(right))?],
         [load @ (I32LoadLocal(_) | I32LoadLocalCompact(_) | I32Load8SLocal(_) | I32Load8ULocal(_) | I32Load16SLocal(_) | I32Load16ULocal(_)), _]
-            if (let Some((kind, arg)) = local_load32(data, load)?) => [BinOpLoadLocalRhs32(PackedOp::new((kind, op),
-                data.push64(Operand64::<(u8, u16, u32)>::new(arg.local1, 0, arg.memory_arg_idx.index() as u32))?))],
+            if (let Some((kind, arg)) = local_load32(data, load)?) =>
+            [load_binop32(data, kind, op, arg, None)?],
         [expr @ (BinOpLocalConstCompact32(_) | BinOpLocalConst32(_)), _]
             if (op == BinOp::IAdd && let Some((BinOp::IShl, local, shift)) = local_const32(data, expr)) =>
             [I32AddLocalShl(local, (shift & 31) as u8)],
@@ -204,6 +204,13 @@ families! {
                 && compact_memory(data, memory) == Some(data.operand64(index))) =>
             [UpdateMemoryLocal32(PackedOp::new(MemoryUpdateOp::BinOp(packed.op.1), data.push128(
                 Operand128::<MemoryUpdateOperand>::new(data.operand64(index), arg.a(), arg.b(), 0))?))],
+        [LocalGet32(address), LoadLocalBinOpMem0(arg), _]
+            if (arg.kind == LoadKind32::U32 && address == u16::from(arg.address)
+                && inline_memory_offset(data, memory) == Some(arg.offset)) =>
+            [UpdateMemoryLocal32(PackedOp::new(MemoryUpdateOp::BinOp(arg.op), data.push128(
+                Operand128::<MemoryUpdateOperand>::new(
+                    Operand64::<CompactMemoryOperand>::new(u32::from(arg.offset), 0, false),
+                    arg.address, u16::from(arg.right), 0))?))],
         [Select32, _] => [SelectStore32(memory)],
         [LocalGet32(addr) | LocalGet64(addr), I32LoadLocal(arg), I32AddConst(1), _]
             if (addr == u16::from(arg.local1)
@@ -243,7 +250,7 @@ families! {
     store_local(tail, data, make: fn(MemoryLocalArg) -> Instruction, width64: bool, memory: MemoryArg) {
         [BinOpLocalLocal32(BinOp::IAdd, dst, index), I32Load8ULocalAddCompact(0, src, src_index), I32Store8(_)]
             if (index == u16::from(src_index) && let Ok(dst) = u8::try_from(dst)
-                && inline_memory_offset(data, memory) == Some(0)) =>
+                && inline_memory_offset(data, memory) == Some(0u16)) =>
             [CopyByteLocalAdd(dst, src, src_index)],
         [LocalGet32(addr) | LocalGet64(addr), value @ (LocalGet32(_) | LocalGet64(_)), _]
             if (let local = match value { LocalGet32(local) if !width64 => Some(local), LocalGet64(local) if width64 => Some(local), _ => None }
@@ -425,8 +432,21 @@ families! {
             [I32LoadLocalCompact(MemoryLocalCompactArg { local, offset })],
         [LocalGet32(local) | LocalGet64(local), _]
             if (let Some(arg) = memory_locals(data, memory, local, 0)?) => [instruction(arg)],
-        [I64Load(_) | F64Load(_)] if (let Some(offset) = inline_memory_offset(data, memory)) =>
-            [I64LoadMem0(offset)],
+        [load] if (let Some(offset) = inline_memory_offset(data, memory)) => [match load {
+            I32Load(_) | F32Load(_) => I32LoadMem0(offset),
+            I32Load8S(_) => I32Load8SMem0(offset),
+            I32Load8U(_) => I32Load8UMem0(offset),
+            I32Load16S(_) => I32Load16SMem0(offset),
+            I32Load16U(_) => I32Load16UMem0(offset),
+            I64Load(_) | F64Load(_) => I64LoadMem0(offset),
+            I64Load8S(_) => I64Load8SMem0(offset),
+            I64Load8U(_) => I64Load8UMem0(offset),
+            I64Load16S(_) => I64Load16SMem0(offset),
+            I64Load16U(_) => I64Load16UMem0(offset),
+            I64Load32S(_) => I64Load32SMem0(offset),
+            I64Load32U(_) => I64Load32UMem0(offset),
+            _ => load,
+        }],
     }
     store128(tail, data, memory: MemoryArg) {
         [LocalGet32(addr) | LocalGet64(addr), LocalGet128(value), _]

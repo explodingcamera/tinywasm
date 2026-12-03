@@ -4,7 +4,6 @@ use super::*;
 use crate::UnwrapExt;
 use crate::engine::Config;
 use crate::interpreter::{InternalValue, Value32, Value64, Value128};
-use crate::store::memory::{MemoryStorage, memory_oob};
 
 /// Global state that can be manipulated by WebAssembly programs
 ///
@@ -55,6 +54,14 @@ impl State {
         Ok(addr | SHARED_MEM_BIT)
     }
 
+    /// Gets the shared backing for a tagged store address.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn get_shared_mem(&self, addr: MemAddr) -> &MemoryShared {
+        debug_assert_ne!(addr & SHARED_MEM_BIT, 0);
+        &self.shared_memories[(addr & !SHARED_MEM_BIT) as usize]
+    }
+
     /// Accesses memory bytes. Shared memories take the lock in an out-of-line call.
     #[inline(always)]
     pub(crate) fn with_memory<R>(
@@ -74,9 +81,20 @@ impl State {
     #[cold]
     #[inline(never)]
     fn with_shared_memory<R>(&self, addr: MemAddr, body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R) -> R {
-        let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
+        let mut guard = self.get_shared_mem(addr).lock();
         let kind = guard.kind;
         body(&mut guard.inner, kind)
+    }
+
+    /// Loads a fixed-width value at a guest base plus offset.
+    #[inline(always)]
+    pub(crate) fn load_memory<T: MemValue<N>, const N: usize>(
+        &mut self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+    ) -> Result<T, Trap> {
+        self.with_memory_at(addr, base, offset, |bytes| T::from_mem_bytes(*bytes))
     }
 
     /// Stores a fixed-width value at a guest base plus offset.
@@ -88,26 +106,39 @@ impl State {
         offset: u64,
         value: T,
     ) -> Result<(), Trap> {
-        // Pass the cold path's arguments separately so ordinary stores need no closure on the stack.
+        self.with_memory_at(addr, base, offset, move |bytes| *bytes = value.to_mem_bytes())
+    }
+
+    /// Accesses a fixed-width memory operand without capturing its address in the callback.
+    #[inline(always)]
+    pub(crate) fn with_memory_at<const N: usize, R>(
+        &mut self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+        access: impl FnOnce(&mut [u8; N]) -> R,
+    ) -> Result<R, Trap> {
         #[cfg(feature = "std")]
         if addr & SHARED_MEM_BIT != 0 {
-            return self.store_shared_memory(addr, base, offset, value);
+            return self.with_shared_memory_at(addr, base, offset, access);
         }
-        value.store_at_offset(&mut self.get_mem_mut(addr).inner, base, offset)
+        let bytes = self.get_mem_mut(addr).inner.read_fixed_at_offset_mut::<N>(base, offset)?;
+        Ok(access(bytes))
     }
 
     #[cfg(feature = "std")]
     #[cold]
     #[inline(never)]
-    fn store_shared_memory<T: MemValue<N>, const N: usize>(
+    fn with_shared_memory_at<const N: usize, R>(
         &self,
         addr: MemAddr,
         base: usize,
         offset: u64,
-        value: T,
-    ) -> Result<(), Trap> {
-        let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
-        value.store_at_offset(&mut guard.inner, base, offset)
+        access: impl FnOnce(&mut [u8; N]) -> R,
+    ) -> Result<R, Trap> {
+        let mut guard = self.get_shared_mem(addr).lock();
+        let bytes = guard.inner.read_fixed_at_offset_mut::<N>(base, offset)?;
+        Ok(access(bytes))
     }
 
     /// Accesses memory for an atomic instruction with the shared lock inlined.
@@ -119,7 +150,7 @@ impl State {
     ) -> R {
         #[cfg(feature = "std")]
         if addr & SHARED_MEM_BIT != 0 {
-            let mut guard = self.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
+            let mut guard = self.get_shared_mem(addr).lock();
             let kind = guard.kind;
             return body(&mut guard.inner, kind);
         }

@@ -59,15 +59,25 @@ macro_rules! execute_instruction {
                 }};
             }
             macro_rules! exec_load {
-                ($memory:ident, $ty:ty, $bytes:literal => 32, $extended:ty) => {{
-                    *$acc32 = $executor.exec_load::<$ty, $bytes>(*$memory, *$acc32, *$acc64)? as $extended as u32;
-                    if $memory.address64 {
+                ($memory:ident, $ty:ty, $bytes:literal => $lane:tt, $extended:ty) => {
+                    exec_load!(@result $lane, $memory.address64,
+                        $executor.exec_load::<$ty, $bytes>(*$memory, *$acc32, *$acc64)? as $extended)
+                };
+                (mem0 $offset:ident, $ty:ty, $bytes:literal => $lane:tt) => {
+                    exec_load!(@result $lane, false,
+                        $executor.state.load_memory::<$ty, $bytes>(
+                            $executor.mem0, *$acc32 as usize, u64::from(*$offset),
+                        )?)
+                };
+                (@result 32, $address64:expr, $value:expr) => {{
+                    *$acc32 = $value as u32;
+                    if $address64 {
                         *$acc64 = 0;
                     }
                 }};
-                ($memory:ident, $ty:ty, $bytes:literal => 64, $extended:ty) => {{
-                    *$acc64 = $executor.exec_load::<$ty, $bytes>(*$memory, *$acc32, *$acc64)? as $extended as u64;
-                    if !$memory.address64 {
+                (@result 64, $address64:expr, $value:expr) => {{
+                    *$acc64 = $value as u64;
+                    if !$address64 {
                         *$acc32 = 0;
                     }
                 }};
@@ -951,10 +961,18 @@ macro_rules! instruction_handlers {
                 *acc32 = 0;
                 *acc64 = 0;
             },
-            I64LoadMem0(offset) => {
-                *acc64 = executor.load_memory::<u64, 8>(executor.mem0, *acc32 as usize, u64::from(*offset))?;
-                *acc32 = 0;
-            },
+            I32LoadMem0(offset) => exec_load!(mem0 offset, u32, 4 => 32),
+            I32Load8SMem0(offset) => exec_load!(mem0 offset, i8, 1 => 32),
+            I32Load8UMem0(offset) => exec_load!(mem0 offset, u8, 1 => 32),
+            I32Load16SMem0(offset) => exec_load!(mem0 offset, i16, 2 => 32),
+            I32Load16UMem0(offset) => exec_load!(mem0 offset, u16, 2 => 32),
+            I64LoadMem0(offset) => exec_load!(mem0 offset, u64, 8 => 64),
+            I64Load8SMem0(offset) => exec_load!(mem0 offset, i8, 1 => 64),
+            I64Load8UMem0(offset) => exec_load!(mem0 offset, u8, 1 => 64),
+            I64Load16SMem0(offset) => exec_load!(mem0 offset, i16, 2 => 64),
+            I64Load16UMem0(offset) => exec_load!(mem0 offset, u16, 2 => 64),
+            I64Load32SMem0(offset) => exec_load!(mem0 offset, i32, 4 => 64),
+            I64Load32UMem0(offset) => exec_load!(mem0 offset, u32, 4 => 64),
             IncMemoryLocal32(arg) => executor.exec_inc_memory_local::<i32, 4>(arg.memory_arg_idx, arg.local1, #[inline(always)] |v| v.wrapping_add(1))?,
             IncMemoryLocal64(arg) => executor.exec_inc_memory_local::<i64, 8>(arg.memory_arg_idx, arg.local1, #[inline(always)] |v| v.wrapping_add(1))?,
             I32StoreLocalLocal(arg) => executor.exec_store_local::<_, 4>(arg.memory_arg_idx, arg.local1, Value32::local_get(&executor.value_stack, &executor.cf, u16::from(arg.local2)))?,
@@ -981,7 +999,7 @@ macro_rules! instruction_handlers {
                 let left = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(*left));
                 let right = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(*right));
                 let base = left.wrapping_add(right) as usize;
-                *acc32 = u32::from(executor.load_memory::<u8, 1>(executor.mem0, base, u64::from(*offset))?);
+                *acc32 = u32::from(executor.state.load_memory::<u8, 1>(executor.mem0, base, u64::from(*offset))?);
             },
             CopyByteLocalAdd(dst, src, index) => {
                 let index = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(*index));
@@ -1026,6 +1044,17 @@ macro_rules! instruction_handlers {
                 let rhs = executor.exec_load_local_kind32(packed.op.0, index, arg.a())?;
                 *acc32 = packed.op.1.exec(*acc32, rhs);
             },
+            LoadLocalBinOpMem0(arg) => {
+                let base = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(arg.address)) as usize;
+                let value = executor.exec_load_kind32(arg.kind, executor.mem0, base, u32::from(arg.offset))?;
+                let rhs = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(arg.right));
+                *acc32 = arg.op.exec(value, rhs);
+            },
+            BinOpLoadLocalRhsMem0(arg) => {
+                let base = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(arg.address)) as usize;
+                let rhs = executor.exec_load_kind32(arg.kind, executor.mem0, base, u32::from(arg.offset))?;
+                *acc32 = arg.op.exec(*acc32, rhs);
+            },
             F64AddLoadLocal(arg) => {
                 let rhs = executor.exec_load_local::<u64, 8>(arg.memory_arg_idx, arg.local1)?;
                 *acc64 = (f64::from_bits(*acc64) + f64::from_bits(rhs)).to_bits();
@@ -1034,10 +1063,7 @@ macro_rules! instruction_handlers {
                 let rhs = executor.exec_load_local::<u64, 8>(arg.memory_arg_idx, arg.local1)?;
                 *acc64 = (f64::from_bits(*acc64) - f64::from_bits(rhs)).to_bits();
             },
-            UpdateMemoryLocal32(packed) => {
-                let arg = executor.operand128(packed.index);
-                executor.exec_update_memory_local32(arg, packed.op)?;
-            },
+            UpdateMemoryLocal32(packed) => executor.exec_update_memory_local32(*packed)?,
             SelectStore32(arg) => {
                 let false_value = Value32::stack_pop(&mut executor.value_stack);
                 let true_value = Value32::stack_pop(&mut executor.value_stack);
