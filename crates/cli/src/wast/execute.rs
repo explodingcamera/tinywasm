@@ -217,22 +217,20 @@ impl WastRunner {
         println!("running {} tests for group: {}", directives.len(), file.name);
         for (i, directive) in directives.into_iter().enumerate() {
             let span = directive.span();
+            let mut record = |name, result| test_group.add_result(name, || span.linecol_in(wast_raw), result);
             use wast::WastDirective::{
                 AssertException, AssertExhaustion, AssertInvalid, AssertMalformed, AssertReturn, AssertTrap,
                 AssertUnlinkable, Invoke, Module as Wat, ModuleDefinition, ModuleInstance as Instance, Register,
             };
 
             match directive {
-                Register { span, name, module } => {
-                    if !module_registry.register(name.to_string(), module) {
-                        test_group.add_result(
-                            format_args!("Register({i})"),
-                            span.linecol_in(wast_raw),
-                            Err("module instance to register was not found".into()),
-                        );
-                        continue;
-                    }
-                    test_group.add_result(format_args!("Register({i})"), span.linecol_in(wast_raw), Ok(()));
+                Register { name, module, .. } => {
+                    let result = if module_registry.register(name.to_string(), module) {
+                        Ok(())
+                    } else {
+                        Err("module instance to register was not found".into())
+                    };
+                    record(format_args!("Register({i})"), result);
                 }
                 Wat(module) => {
                     let result = catch_unwind_silent(|| {
@@ -243,12 +241,10 @@ impl WastRunner {
                     })
                     .map_err(|e| CliError::Message(format!("failed to parse wat module: {}", try_downcast_panic(e))));
 
-                    match &result {
-                        Err(_err) => debug!("failed to parse module: {_err:?}"),
-                        Ok((name, instance)) => module_registry.update_last_instance(instance.clone(), name.clone()),
-                    };
-
-                    test_group.add_result(format_args!("Wat({i})"), span.linecol_in(wast_raw), result.map(|_| ()));
+                    let result = result
+                        .inspect_err(|_err| debug!("failed to parse module: {_err:?}"))
+                        .map(|(name, instance)| module_registry.update_last_instance(instance, name));
+                    record(format_args!("Wat({i})"), result);
                 }
                 ModuleDefinition(module) => {
                     let result =
@@ -260,17 +256,12 @@ impl WastRunner {
                                 ))
                             });
 
-                    if let Ok((name, module)) = &result {
-                        module_registry.define(module.clone(), name.clone());
-                    }
-
-                    test_group.add_result(
+                    record(
                         format_args!("ModuleDefinition({i})"),
-                        span.linecol_in(wast_raw),
-                        result.map(|_| ()),
+                        result.map(|(name, module)| module_registry.define(module, name)),
                     );
                 }
-                Instance { span, instance, module } => {
+                Instance { instance, module, .. } => {
                     let name = instance.map(|id| id.name().to_string());
                     let result = catch_unwind_silent(|| {
                         let module = module_registry.definition(module).ok_or("module definition was not found")?;
@@ -284,25 +275,20 @@ impl WastRunner {
                     })
                     .and_then(|result| result);
 
-                    if let Ok(instance) = &result {
-                        module_registry.update_last_instance(instance.clone(), name);
-                    }
-                    test_group.add_result(
+                    record(
                         format_args!("ModuleInstance({i})"),
-                        span.linecol_in(wast_raw),
-                        result.map(|_| ()),
+                        result.map(|instance| module_registry.update_last_instance(instance, name)),
                     );
                 }
-                AssertMalformed { span, mut module, message } => {
+                AssertMalformed { mut module, message, .. } => {
                     let Ok(encoded) = module.encode() else {
-                        test_group.add_result(format_args!("AssertMalformed({i})"), span.linecol_in(wast_raw), Ok(()));
+                        record(format_args!("AssertMalformed({i})"), Ok(()));
                         continue;
                     };
                     let parsed =
                         catch_unwind_silent(|| tinywasm::parse_bytes(&encoded)).is_ok_and(|result| result.is_ok());
-                    test_group.add_result(
+                    record(
                         format_args!("AssertMalformed({i})"),
-                        span.linecol_in(wast_raw),
                         if parsed && !ACCEPTED_MALFORMED_MESSAGES.contains(&message) {
                             Err(format!("expected module to be malformed: {message}").into())
                         } else {
@@ -310,12 +296,11 @@ impl WastRunner {
                         },
                     );
                 }
-                AssertInvalid { span, mut module, message } => {
+                AssertInvalid { mut module, message, .. } => {
                     let parsed = catch_unwind_silent(move || tinywasm::parse_bytes(&module.encode().unwrap()))
                         .is_ok_and(|result| result.is_ok());
-                    test_group.add_result(
+                    record(
                         format_args!("AssertInvalid({i})"),
-                        span.linecol_in(wast_raw),
                         if parsed && !ACCEPTED_INVALID_MESSAGES.contains(&message) {
                             Err(format!("expected module to be invalid: {message}").into())
                         } else {
@@ -323,7 +308,7 @@ impl WastRunner {
                         },
                     );
                 }
-                AssertExhaustion { call, message, span } => {
+                AssertExhaustion { call, message, .. } => {
                     let module = module_registry.instance(call.module);
                     let args = convert_arguments(&mut store, call.args)?;
                     let res = catch_unwind_silent(|| {
@@ -339,9 +324,9 @@ impl WastRunner {
                         }
                         _ => Err("expected trap".into()),
                     };
-                    test_group.add_result(format_args!("AssertExhaustion({i})"), span.linecol_in(wast_raw), result);
+                    record(format_args!("AssertExhaustion({i})"), result);
                 }
-                AssertTrap { exec, message, span } => {
+                AssertTrap { exec, message, .. } => {
                     let outcome =
                         Self::execute_assertion(exec, &mut store, &module_registry, &mut call_results, fuel_slice);
                     let result = match outcome {
@@ -357,9 +342,9 @@ impl WastRunner {
                         Ok(Err(err)) => Err(format!("expected trap, {message}, got: {err:?}").into()),
                         Ok(Ok(())) => Err(format!("expected trap {message}, got Ok").into()),
                     };
-                    test_group.add_result(format_args!("AssertTrap({i})"), span.linecol_in(wast_raw), result);
+                    record(format_args!("AssertTrap({i})"), result);
                 }
-                AssertException { exec, span } => {
+                AssertException { exec, .. } => {
                     let outcome =
                         Self::execute_assertion(exec, &mut store, &module_registry, &mut call_results, fuel_slice);
                     let result = match outcome {
@@ -368,9 +353,9 @@ impl WastRunner {
                         Ok(Err(err)) => Err(format!("expected exception, got: {err:?}").into()),
                         Ok(Ok(())) => Err("expected exception, got Ok".into()),
                     };
-                    test_group.add_result(format_args!("AssertException({i})"), span.linecol_in(wast_raw), result);
+                    record(format_args!("AssertException({i})"), result);
                 }
-                AssertUnlinkable { mut module, span, message } => {
+                AssertUnlinkable { mut module, message, .. } => {
                     let res = catch_unwind_silent(|| {
                         let module = tinywasm::parse_bytes(&module.encode().expect("failed to encode module"))
                             .expect("failed to parse module");
@@ -393,7 +378,7 @@ impl WastRunner {
                         Ok(Err(err)) => Err(format!("expected linker error, {message}, got: {err:?}").into()),
                         Ok(Ok(_)) => Err(format!("expected linker error {message}, got Ok").into()),
                     };
-                    test_group.add_result(format_args!("AssertUnlinkable({i})"), span.linecol_in(wast_raw), result);
+                    record(format_args!("AssertUnlinkable({i})"), result);
                 }
                 Invoke(invoke) => {
                     let name = invoke.name;
@@ -407,15 +392,14 @@ impl WastRunner {
                     let res = res
                         .map_err(|e| CliError::Message(format!("test panicked: {}", try_downcast_panic(e))))
                         .and_then(|r| r);
-                    test_group.add_result(format_args!("Invoke({name}-{i})"), span.linecol_in(wast_raw), res);
+                    record(format_args!("Invoke({name}-{i})"), res);
                 }
-                AssertReturn { span, exec, results } => {
+                AssertReturn { exec, results, .. } => {
                     let expected =
                         match results.into_iter().map(ExpectedValue::alternatives).collect::<Result<Vec<_>>>() {
                             Err(err) => {
-                                test_group.add_result(
+                                record(
                                     format_args!("AssertReturn(unsupported-{i})"),
-                                    span.linecol_in(wast_raw),
                                     Err(format!("failed to convert expected results: {err:?}").into()),
                                 );
                                 continue;
@@ -425,9 +409,8 @@ impl WastRunner {
 
                     let invoke = match exec {
                         wast::WastExecute::Wat(_) => {
-                            test_group.add_result(
+                            record(
                                 format_args!("AssertReturn(unsupported-{i})"),
-                                span.linecol_in(wast_raw),
                                 Err("unsupported directive: wat not supported".into()),
                             );
                             continue;
@@ -451,11 +434,7 @@ impl WastRunner {
                                 }
                             })();
                             let name = if result.is_ok() { global } else { "unsupported" };
-                            test_group.add_result(
-                                format_args!("AssertReturn({name}-{i})"),
-                                span.linecol_in(wast_raw),
-                                result,
-                            );
+                            record(format_args!("AssertReturn({name}-{i})"), result);
                             continue;
                         }
                         wast::WastExecute::Invoke(invoke) => invoke,
@@ -484,17 +463,9 @@ impl WastRunner {
                     let res = res
                         .map_err(|e| CliError::Message(format!("test panicked: {}", try_downcast_panic(e))))
                         .and_then(|r| r);
-                    test_group.add_result(
-                        format_args!("AssertReturn({invoke_name}-{i})"),
-                        span.linecol_in(wast_raw),
-                        res,
-                    );
+                    record(format_args!("AssertReturn({invoke_name}-{i})"), res);
                 }
-                _ => test_group.add_result(
-                    format_args!("Unknown({i})"),
-                    span.linecol_in(wast_raw),
-                    Err("unsupported directive".into()),
-                ),
+                _ => record(format_args!("Unknown({i})"), Err("unsupported directive".into())),
             }
         }
 
@@ -503,10 +474,13 @@ impl WastRunner {
 }
 
 fn try_downcast_panic(panic: Box<dyn std::any::Any + Send>) -> String {
-    let info = panic.downcast_ref::<panic::PanicHookInfo>().map(ToString::to_string);
-    let info_string = panic.downcast_ref::<String>().cloned();
-    let info_str = panic.downcast::<&str>().ok().map(|s| *s);
-    info.unwrap_or_else(|| info_str.unwrap_or(&info_string.unwrap_or("unknown panic".to_owned())).to_string())
+    if let Some(info) = panic.downcast_ref::<panic::PanicHookInfo>() {
+        return info.to_string();
+    }
+    match panic.downcast::<String>() {
+        Ok(message) => *message,
+        Err(panic) => panic.downcast_ref::<&str>().copied().unwrap_or("unknown panic").to_owned(),
+    }
 }
 
 fn exec_fn_instance(

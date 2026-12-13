@@ -120,10 +120,10 @@ impl TestGroup {
         Self { passed: 0, failures: Vec::new(), file: file.to_string() }
     }
 
-    fn add_result(&mut self, name: Arguments<'_>, linecol: (usize, usize), result: Result<()>) {
+    fn add_result(&mut self, name: Arguments<'_>, linecol: impl FnOnce() -> (usize, usize), result: Result<()>) {
         match result {
             Ok(()) => self.passed += 1,
-            Err(error) => self.failures.push(TestFailure { name: name.to_string(), linecol, error }),
+            Err(error) => self.failures.push(TestFailure { name: name.to_string(), linecol: linecol(), error }),
         }
     }
 }

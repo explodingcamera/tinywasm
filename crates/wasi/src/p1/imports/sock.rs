@@ -3,10 +3,10 @@ use std::io::{IoSliceMut, Write};
 use tinywasm::FuncContext;
 
 use crate::p1::abi::*;
-use crate::p1::ctx::{Descriptor, Resource, state, state_mut};
+use crate::p1::ctx::{Descriptor, Resource, state};
 use crate::p1::memory::GuestMemory;
 
-use super::WasiResult;
+use super::{WasiResult, return_descriptor};
 
 pub(super) fn sock_accept(mut ctx: FuncContext<'_>, (fd, flags, result_ptr): (i32, i32, i32)) -> WasiResult<Errno> {
     if flags as u32 > FDFLAGS_ALL.into() {
@@ -19,20 +19,11 @@ pub(super) fn sock_accept(mut ctx: FuncContext<'_>, (fd, flags, result_ptr): (i3
     descriptor.require_rights(RIGHT_SOCK_ACCEPT)?;
     let Resource::TcpListener(listener) = &descriptor.resource else { return Ok(NOTSOCK) };
     let rights = descriptor.inheriting_rights;
-    let (stream, _) = listener.accept().map_err(|error| io_errno(&error))?;
-    stream.set_nonblocking(flags & FDFLAG_NONBLOCK != 0).map_err(|error| io_errno(&error))?;
-    let new_fd = state_mut(&mut ctx)?.insert_descriptor(Descriptor {
-        resource: Resource::TcpStream(stream),
-        rights,
-        inheriting_rights: 0,
-        flags,
-        preopen_path: None,
-    })?;
-    if let Err(errno) = memory.write(ctx.store_mut(), result_ptr, &new_fd.to_le_bytes()) {
-        let _ = state_mut(&mut ctx)?.descriptors[new_fd as usize].take();
-        return Ok(errno);
-    }
-    Ok(SUCCESS)
+    let (stream, _) = listener.accept().map_err(Errno::from)?;
+    stream.set_nonblocking(flags & FDFLAG_NONBLOCK != 0).map_err(Errno::from)?;
+    let descriptor =
+        Descriptor { resource: Resource::TcpStream(stream), rights, inheriting_rights: 0, flags, preopen_path: None };
+    return_descriptor(&mut ctx, memory, result_ptr, descriptor)
 }
 
 pub(super) fn sock_recv(
@@ -74,9 +65,7 @@ pub(super) fn sock_recv(
     memory.scatter(ctx.store_mut(), &iovecs, &buffer[..written])?;
     memory.write(ctx.store_mut(), data_len_ptr, &(written as u32).to_le_bytes())?;
     let result_flags = u16::from(truncated);
-    Ok(memory
-        .write(ctx.store_mut(), result_flags_ptr, &result_flags.to_le_bytes())
-        .map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_flags_ptr, &result_flags.to_le_bytes())))
 }
 
 pub(super) fn sock_send(
@@ -100,10 +89,8 @@ pub(super) fn sock_send(
         Resource::UdpSocket(socket) => socket.send(&data),
         _ => return Ok(NOTSOCK),
     }
-    .map_err(|error| io_errno(&error))?;
-    Ok(memory
-        .write(ctx.store_mut(), data_len_ptr, &(sent as u32).to_le_bytes())
-        .map_or_else(|errno| errno, |()| SUCCESS))
+    .map_err(Errno::from)?;
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), data_len_ptr, &(sent as u32).to_le_bytes())))
 }
 
 pub(super) fn sock_shutdown(ctx: FuncContext<'_>, (fd, how): (i32, i32)) -> WasiResult<Errno> {
@@ -120,5 +107,5 @@ pub(super) fn sock_shutdown(ctx: FuncContext<'_>, (fd, how): (i32, i32)) -> Wasi
         Resource::UdpSocket(socket) => rustix::net::shutdown(socket, how),
         _ => return Ok(NOTSOCK),
     };
-    Ok(result.map_or_else(Errno::from, |()| SUCCESS))
+    Ok(Errno::from_result(result))
 }

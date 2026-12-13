@@ -211,54 +211,15 @@ impl Imports {
 }
 
 impl ResolvedImports {
-    fn compare_types<T: PartialEq>(import: &Import, actual: &T, expected: &T) -> Result<()> {
-        if expected != actual {
+    fn require_compatible(import: &Import, compatible: bool) -> Result<()> {
+        if !compatible {
             return cold!(Err(LinkingError::incompatible_import_type(import).into()));
         }
         Ok(())
     }
 
-    fn compare_table_types(import: &Import, actual: &TableType, expected: &TableType) -> Result<()> {
-        Self::compare_types(import, &actual.arch(), &expected.arch())?;
-        if actual.element_type != expected.element_type {
-            return Err(LinkingError::incompatible_import_type(import).into());
-        }
-        if actual.size_initial < expected.size_initial {
-            return cold!(Err(LinkingError::incompatible_import_type(import).into()));
-        }
-
-        match expected.size_max {
-            Some(expected_max) if actual.size_max.is_none_or(|actual_max| actual_max > expected_max) => {
-                cold!(Err(LinkingError::incompatible_import_type(import).into()))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn compare_memory_types(
-        import: &Import,
-        actual: &MemoryType,
-        expected: &MemoryType,
-        real_size: usize,
-    ) -> Result<()> {
-        Self::compare_types(import, &expected.arch(), &actual.arch())?;
-        Self::compare_types(import, &expected.shared(), &actual.shared())?;
-
-        if (real_size as u64) < expected.page_count_initial() {
-            return Err(LinkingError::incompatible_import_type(import).into());
-        }
-
-        if expected.page_size() != actual.page_size() {
-            return Err(LinkingError::incompatible_import_type(import).into());
-        }
-
-        if let Some(max) = expected.page_count_max_declared()
-            && actual.page_count_max_declared().is_none_or(|actual_max| actual_max > max)
-        {
-            return Err(LinkingError::incompatible_import_type(import).into());
-        }
-
-        Ok(())
+    fn limits_match(size: u64, max: Option<u64>, required_min: u64, allowed_max: Option<u64>) -> bool {
+        size >= required_min && allowed_max.is_none_or(|upper| max.is_some_and(|max| max <= upper))
     }
 
     /// Validates and binds imports in module import order.
@@ -317,9 +278,10 @@ impl ResolvedImports {
                         .ok_or_else(|| LinkingError::incompatible_import_type(import))?;
                     let actual_ty = func.resolve_import_type(type_addrs)?;
                     let actual_type_addr = store.register_host_type(&actual_ty);
-                    if !store.state.type_addr_is_subtype(actual_type_addr, *expected_type_addr) {
-                        return cold!(Err(LinkingError::incompatible_import_type(import).into()));
-                    }
+                    Self::require_compatible(
+                        import,
+                        store.state.type_addr_is_subtype(actual_type_addr, *expected_type_addr),
+                    )?;
                     ExternVal::Func(func.instantiate_registered(store, actual_type_addr).addr())
                 }
                 Extern::Tag(tag) => {
@@ -328,10 +290,6 @@ impl ResolvedImports {
                 }
             };
 
-            if val.kind() != (&import.kind).into() {
-                return cold!(Err(LinkingError::incompatible_import_type(import).into()));
-            }
-
             match (val, &import.kind) {
                 (ExternVal::Global(global_addr), ImportKind::Global(ty)) => {
                     let global_ty = store.state.globals.ty(global_addr);
@@ -339,51 +297,59 @@ impl ResolvedImports {
                     let compatible = global_ty.mutable == ty.mutable
                         && store.state.value_type_is_subtype(global_ty.ty, expected.ty)
                         && (!ty.mutable || store.state.value_type_is_subtype(expected.ty, global_ty.ty));
-                    if !compatible {
-                        return cold!(Err(LinkingError::incompatible_import_type(import).into()));
-                    }
+                    Self::require_compatible(import, compatible)?;
                     imports.globals.push(global_addr);
                 }
                 (ExternVal::Table(table_addr), ImportKind::Table(ty)) => {
                     let table = store.state.get_table(table_addr);
-                    let mut kind = table.kind;
-                    kind.size_initial = table.size() as u64;
                     let element_type = crate::store::canonicalize_ref_type(ty.element_type, type_addrs);
-                    let expected = match ty.arch() {
-                        MemoryArch::I32 => TableType::new(element_type, ty.size_initial, ty.size_max),
-                        MemoryArch::I64 => TableType::new64(element_type, ty.size_initial, ty.size_max),
-                    };
-                    Self::compare_table_types(import, &kind, &expected)?;
+                    Self::require_compatible(
+                        import,
+                        table.kind.arch() == ty.arch()
+                            && table.kind.element_type == element_type
+                            && Self::limits_match(
+                                table.size() as u64,
+                                table.kind.size_max,
+                                ty.size_initial,
+                                ty.size_max,
+                            ),
+                    )?;
                     imports.tables.push(table_addr);
                 }
                 (ExternVal::Memory(memory_addr), ImportKind::Memory(ty)) => {
                     let kind = store.state.memory_type(memory_addr);
                     let (_, pages) = store.state.memory_size(memory_addr);
-                    Self::compare_memory_types(import, &kind, ty, pages)?;
+                    Self::require_compatible(
+                        import,
+                        kind.arch() == ty.arch()
+                            && kind.shared() == ty.shared()
+                            && kind.page_size() == ty.page_size()
+                            && Self::limits_match(
+                                pages as u64,
+                                kind.page_count_max_declared(),
+                                ty.page_count_initial(),
+                                ty.page_count_max_declared(),
+                            ),
+                    )?;
                     imports.memories.push(memory_addr);
                 }
                 (ExternVal::Func(func_addr), ImportKind::Function(ty)) => {
                     let expected_type_addr =
                         type_addrs.get(*ty as usize).ok_or_else(|| LinkingError::incompatible_import_type(import))?;
-                    if !store.state.type_addr_is_subtype(store.code.funcs.type_addr(func_addr), *expected_type_addr) {
-                        return cold!(Err(LinkingError::incompatible_import_type(import).into()));
-                    }
+                    Self::require_compatible(
+                        import,
+                        store.state.type_addr_is_subtype(store.code.funcs.type_addr(func_addr), *expected_type_addr),
+                    )?;
                     imports.funcs.push(func_addr);
                 }
                 (ExternVal::Tag(tag_addr), ImportKind::Tag(ty)) => {
                     let expected_type_addr = type_addrs
                         .get(ty.type_idx as usize)
                         .ok_or_else(|| LinkingError::incompatible_import_type(import))?;
-                    if store.state.get_tag(tag_addr).type_addr != *expected_type_addr {
-                        return cold!(Err(LinkingError::incompatible_import_type(import).into()));
-                    }
+                    Self::require_compatible(import, store.state.get_tag(tag_addr).type_addr == *expected_type_addr)?;
                     imports.tags.push(tag_addr);
                 }
-                (actual, expected) => unreachable_debug!(
-                    "import kind checked above" | "import kind checked above: expected {:?}, got {:?}",
-                    expected,
-                    actual
-                ),
+                _ => return cold!(Err(LinkingError::incompatible_import_type(import).into())),
             }
         }
 

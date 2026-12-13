@@ -5,10 +5,10 @@ use cap_std::fs::{Dir, OpenOptions};
 use tinywasm::FuncContext;
 
 use crate::p1::abi::*;
-use crate::p1::ctx::{Descriptor, Resource, state, state_mut};
+use crate::p1::ctx::{Descriptor, Resource, state};
 use crate::p1::memory::GuestMemory;
 
-use super::WasiResult;
+use super::{WasiResult, return_descriptor};
 
 const MAX_PATH_BYTES: usize = 4096;
 
@@ -18,7 +18,7 @@ pub(super) fn path_create_directory(
 ) -> WasiResult<Errno> {
     let path = guest_path(&ctx, path_ptr, path_len)?;
     let dir = directory(&ctx, fd, RIGHT_PATH_CREATE_DIRECTORY)?;
-    Ok(dir.create_dir(path).map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(dir.create_dir(path).map_err(path_errno)))
 }
 
 pub(super) fn path_remove_directory(
@@ -27,13 +27,13 @@ pub(super) fn path_remove_directory(
 ) -> WasiResult<Errno> {
     let path = guest_path(&ctx, path_ptr, path_len)?;
     let dir = directory(&ctx, fd, RIGHT_PATH_REMOVE_DIRECTORY)?;
-    Ok(dir.remove_dir(path).map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(dir.remove_dir(path).map_err(path_errno)))
 }
 
 pub(super) fn path_unlink_file(ctx: FuncContext<'_>, (fd, path_ptr, path_len): (i32, i32, i32)) -> WasiResult<Errno> {
     let path = guest_path(&ctx, path_ptr, path_len)?;
     let dir = directory(&ctx, fd, RIGHT_PATH_UNLINK_FILE)?;
-    Ok(dir.remove_file_or_symlink(path).map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(dir.remove_file_or_symlink(path).map_err(path_errno)))
 }
 
 pub(super) fn path_open(
@@ -79,7 +79,7 @@ pub(super) fn path_open(
     parent.require_rights(RIGHT_PATH_OPEN)?;
     let rights = rights as u64;
     let inheriting_rights = inheriting_rights as u64;
-    if rights & !parent.inheriting_rights != 0 || inheriting_rights & !parent.inheriting_rights != 0 {
+    if (rights | inheriting_rights) & !parent.inheriting_rights != 0 {
         return Ok(NOTCAPABLE);
     }
     if create && parent.rights & RIGHT_PATH_CREATE_FILE == 0 {
@@ -89,7 +89,7 @@ pub(super) fn path_open(
         return Ok(NOTCAPABLE);
     }
     let Resource::Directory(parent_dir) = &parent.resource else { return Ok(NOTDIR) };
-    let parent_dir = parent_dir.try_clone().map_err(|error| path_errno(&error))?;
+    let parent_dir = parent_dir.try_clone().map_err(path_errno)?;
     let mut options = OpenOptions::new();
     let write = create || truncate || rights & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE) != 0;
     options
@@ -102,33 +102,17 @@ pub(super) fn path_open(
         .follow(if follow { FollowSymlinks::Yes } else { FollowSymlinks::No })
         .nonblock(fd_flags & FDFLAG_NONBLOCK != 0)
         .maybe_dir(true);
-    let file = parent_dir.open_with(&path, &options).map_err(|error| path_errno(&error))?;
-    let descriptor = if file.metadata().map_err(|error| path_errno(&error))?.is_dir() {
-        Descriptor {
-            resource: Resource::Directory(Dir::reopen_dir(&file).map_err(|error| path_errno(&error))?),
-            rights: rights & DIRECTORY_RIGHTS,
-            inheriting_rights,
-            flags: fd_flags,
-            preopen_path: None,
-        }
+    let file = parent_dir.open_with(&path, &options).map_err(path_errno)?;
+    let (resource, rights, inheriting_rights) = if file.metadata().map_err(path_errno)?.is_dir() {
+        (Resource::Directory(Dir::reopen_dir(&file).map_err(path_errno)?), rights & DIRECTORY_RIGHTS, inheriting_rights)
     } else {
         if open_flags & OFLAG_DIRECTORY != 0 {
             return Ok(NOTDIR);
         }
-        Descriptor {
-            resource: Resource::File(file),
-            rights: rights & FILE_RIGHTS,
-            inheriting_rights: 0,
-            flags: fd_flags,
-            preopen_path: None,
-        }
+        (Resource::File(file), rights & FILE_RIGHTS, 0)
     };
-    let new_fd = state_mut(&mut ctx)?.insert_descriptor(descriptor)?;
-    if let Err(errno) = memory.write(ctx.store_mut(), result_ptr, &new_fd.to_le_bytes()) {
-        let _ = state_mut(&mut ctx)?.descriptors[new_fd as usize].take();
-        return Ok(errno);
-    }
-    Ok(SUCCESS)
+    let descriptor = Descriptor { resource, rights, inheriting_rights, flags: fd_flags, preopen_path: None };
+    return_descriptor(&mut ctx, memory, result_ptr, descriptor)
 }
 
 pub(super) fn path_filestat_get(
@@ -143,10 +127,10 @@ pub(super) fn path_filestat_get(
     let path = guest_path(&ctx, path_ptr, path_len)?;
     let dir = directory(&ctx, fd, RIGHT_PATH_FILESTAT_GET)?;
     let metadata = if follow { dir.metadata(&path) } else { dir.symlink_metadata(&path) };
-    let metadata = metadata.map_err(|error| path_errno(&error))?;
+    let metadata = metadata.map_err(path_errno)?;
     let bytes = filestat(&metadata);
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &bytes).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &bytes)))
 }
 
 pub(super) fn path_filestat_set_times(
@@ -155,11 +139,7 @@ pub(super) fn path_filestat_set_times(
 ) -> WasiResult<Errno> {
     let lookup_flags = lookup_flags as u32;
     let flags = flags as u32;
-    if lookup_flags & !LOOKUP_SYMLINK_FOLLOW != 0
-        || flags > FSTFLAGS_ALL.into()
-        || flags & u32::from(FSTFLAG_ATIM | FSTFLAG_ATIM_NOW) == u32::from(FSTFLAG_ATIM | FSTFLAG_ATIM_NOW)
-        || flags & u32::from(FSTFLAG_MTIM | FSTFLAG_MTIM_NOW) == u32::from(FSTFLAG_MTIM | FSTFLAG_MTIM_NOW)
-    {
+    if lookup_flags & !LOOKUP_SYMLINK_FOLLOW != 0 || !valid_timestamp_flags(flags) {
         return Ok(INVAL);
     }
     let follow = lookup_flags & LOOKUP_SYMLINK_FOLLOW != 0;
@@ -171,7 +151,7 @@ pub(super) fn path_filestat_set_times(
     let atime = time_spec(flags as u16, FSTFLAG_ATIM, FSTFLAG_ATIM_NOW, atim as u64);
     let mtime = time_spec(flags as u16, FSTFLAG_MTIM, FSTFLAG_MTIM_NOW, mtim as u64);
     let result = if follow { dir.set_times(&path, atime, mtime) } else { dir.set_symlink_times(&path, atime, mtime) };
-    Ok(result.map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(result.map_err(path_errno)))
 }
 
 pub(super) fn path_link(
@@ -185,7 +165,7 @@ pub(super) fn path_link(
     let new_path = guest_path(&ctx, new_ptr, new_len)?;
     let old_dir = directory(&ctx, old_fd, RIGHT_PATH_LINK_SOURCE)?;
     let new_dir = directory(&ctx, new_fd, RIGHT_PATH_LINK_TARGET)?;
-    Ok(old_dir.hard_link(old_path, &new_dir, new_path).map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(old_dir.hard_link(old_path, &new_dir, new_path).map_err(path_errno)))
 }
 
 pub(super) fn path_rename(
@@ -196,7 +176,7 @@ pub(super) fn path_rename(
     let new_path = guest_path(&ctx, new_ptr, new_len)?;
     let old_dir = directory(&ctx, old_fd, RIGHT_PATH_RENAME_SOURCE)?;
     let new_dir = directory(&ctx, new_fd, RIGHT_PATH_RENAME_TARGET)?;
-    Ok(old_dir.rename(old_path, &new_dir, new_path).map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(old_dir.rename(old_path, &new_dir, new_path).map_err(path_errno)))
 }
 
 pub(super) fn path_readlink(
@@ -208,13 +188,11 @@ pub(super) fn path_readlink(
     memory.check_range(&ctx, used_ptr as u32 as usize, 4)?;
     let path = guest_path(&ctx, path_ptr, path_len)?;
     let dir = directory(&ctx, fd, RIGHT_PATH_READLINK)?;
-    let target = dir.read_link_contents(path).map_err(|error| path_errno(&error))?;
+    let target = dir.read_link_contents(path).map_err(path_errno)?;
     let bytes = os_bytes(target.as_os_str());
     let written = bytes.len().min(buffer_len as u32 as usize);
     memory.write(ctx.store_mut(), buffer_ptr, &bytes[..written])?;
-    Ok(memory
-        .write(ctx.store_mut(), used_ptr, &(written as u32).to_le_bytes())
-        .map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), used_ptr, &(written as u32).to_le_bytes())))
 }
 
 pub(super) fn path_symlink(
@@ -232,14 +210,14 @@ pub(super) fn path_symlink(
     let target = PathBuf::from(std::str::from_utf8(&target_bytes).map_err(|_| ILSEQ)?);
     let new_path = guest_path(&ctx, new_ptr, new_len)?;
     let dir = directory(&ctx, fd, RIGHT_PATH_SYMLINK)?;
-    Ok(DirExt::symlink(&dir, target, new_path).map_or_else(|error| path_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(DirExt::symlink(&dir, target, new_path).map_err(path_errno)))
 }
 
 fn directory(ctx: &FuncContext<'_>, fd: i32, right: u64) -> Result<Dir, Errno> {
     let descriptor = state(ctx).map_err(|_| IO)?.descriptor(fd)?;
     descriptor.require_rights(right)?;
     let Resource::Directory(dir) = &descriptor.resource else { return Err(NOTDIR) };
-    dir.try_clone().map_err(|error| path_errno(&error))
+    dir.try_clone().map_err(path_errno)
 }
 
 fn guest_path(ctx: &FuncContext<'_>, pointer: i32, len: i32) -> Result<PathBuf, Errno> {

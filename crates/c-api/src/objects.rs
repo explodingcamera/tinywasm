@@ -12,14 +12,10 @@ use std::{
 use tinywasm::{FuncRef, Function, Global, Memory, Module, ModuleInstance, Table};
 
 /// Calls the optional finalizer when replaced or dropped.
+#[derive(Default)]
 pub(crate) struct HostInfo {
     pub(crate) data: *mut c_void,
     pub(crate) finalizer: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-impl Default for HostInfo {
-    fn default() -> Self {
-        Self { data: ptr::null_mut(), finalizer: None }
-    }
 }
 impl Drop for HostInfo {
     fn drop(&mut self) {
@@ -199,12 +195,7 @@ reference_api!(
 
 macro_rules! reference_casts {
     ($pattern:pat, $up:ident, $down:ident, $up_const:ident, $down_const:ident) => {
-        export! { pub unsafe extern "C" fn $up(value: *mut wasm_ref_t) -> *mut wasm_ref_t { value }}
-        export! { pub unsafe extern "C" fn $up_const(value: *const wasm_ref_t) -> *const wasm_ref_t { value }}
-        export! { pub unsafe extern "C" fn $down(value: *mut wasm_ref_t) -> *mut wasm_ref_t {
-            if unsafe { value.as_ref() }.is_some_and(|value| matches!(&value.0.kind, $pattern)) { value } else { ptr::null_mut() }
-        }}
-        export! { pub unsafe extern "C" fn $down_const(value: *const wasm_ref_t) -> *const wasm_ref_t { unsafe { $down(value.cast_mut()) } }}
+        borrowed_casts!(wasm_ref_t, $up, $down, $up_const, $down_const, |value| matches!(&value.0.kind, $pattern));
     };
 }
 reference_casts!(

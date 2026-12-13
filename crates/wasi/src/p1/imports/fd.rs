@@ -41,14 +41,14 @@ pub(super) fn fd_fdstat_get(mut ctx: FuncContext<'_>, (fd, result_ptr): (i32, i3
     let descriptor = state(&ctx)?.descriptor(fd)?;
     let mut bytes = [0; 24];
     bytes[0] = match &descriptor.resource {
-        Resource::File(file) => file_type(&file.metadata().map_err(|error| io_errno(&error))?),
+        Resource::File(file) => file_type(&file.metadata().map_err(Errno::from)?),
         _ => descriptor.file_type(),
     };
     put(&mut bytes, 2, descriptor.flags.to_le_bytes());
     put(&mut bytes, 8, descriptor.rights.to_le_bytes());
     put(&mut bytes, 16, descriptor.inheriting_rights.to_le_bytes());
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &bytes).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &bytes)))
 }
 
 pub(super) fn fd_fdstat_set_flags(mut ctx: FuncContext<'_>, (fd, flags): (i32, i32)) -> WasiResult<Errno> {
@@ -65,13 +65,13 @@ pub(super) fn fd_fdstat_set_flags(mut ctx: FuncContext<'_>, (fd, flags): (i32, i
     let nonblocking = flags & FDFLAG_NONBLOCK != 0;
     match &descriptor.resource {
         Resource::TcpListener(listener) if flags == FDFLAG_NONBLOCK || flags == 0 => {
-            listener.set_nonblocking(nonblocking).map_err(|error| io_errno(&error))?
+            listener.set_nonblocking(nonblocking).map_err(Errno::from)?
         }
         Resource::TcpStream(stream) if flags == FDFLAG_NONBLOCK || flags == 0 => {
-            stream.set_nonblocking(nonblocking).map_err(|error| io_errno(&error))?
+            stream.set_nonblocking(nonblocking).map_err(Errno::from)?
         }
         Resource::UdpSocket(socket) if flags == FDFLAG_NONBLOCK || flags == 0 => {
-            socket.set_nonblocking(nonblocking).map_err(|error| io_errno(&error))?
+            socket.set_nonblocking(nonblocking).map_err(Errno::from)?
         }
         Resource::TcpListener(_) | Resource::TcpStream(_) | Resource::UdpSocket(_) => return Ok(INVAL),
         Resource::File(file) => set_file_status_flags(file, flags)?,
@@ -100,8 +100,8 @@ pub(super) fn fd_filestat_get(mut ctx: FuncContext<'_>, (fd, result_ptr): (i32, 
     let descriptor = state(&ctx)?.descriptor(fd)?;
     descriptor.require_rights(RIGHT_FD_FILESTAT_GET)?;
     let bytes = match &descriptor.resource {
-        Resource::File(file) => filestat(&file.metadata().map_err(|error| io_errno(&error))?),
-        Resource::Directory(dir) => filestat(&dir.dir_metadata().map_err(|error| io_errno(&error))?),
+        Resource::File(file) => filestat(&file.metadata().map_err(Errno::from)?),
+        Resource::Directory(dir) => filestat(&dir.dir_metadata().map_err(Errno::from)?),
         Resource::Stdin
         | Resource::Stdout
         | Resource::Stderr
@@ -114,14 +114,14 @@ pub(super) fn fd_filestat_get(mut ctx: FuncContext<'_>, (fd, result_ptr): (i32, 
         }
     };
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &bytes).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &bytes)))
 }
 
 pub(super) fn fd_filestat_set_size(mut ctx: FuncContext<'_>, (fd, size): (i32, i64)) -> WasiResult<Errno> {
     let descriptor = state_mut(&mut ctx)?.descriptor_mut(fd)?;
     descriptor.require_rights(RIGHT_FD_FILESTAT_SET_SIZE)?;
     let Resource::File(file) = &descriptor.resource else { return Ok(ISDIR) };
-    Ok(file.set_len(size as u64).map_or_else(|error| io_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(file.set_len(size as u64)))
 }
 
 pub(super) fn fd_filestat_set_times(
@@ -129,10 +129,7 @@ pub(super) fn fd_filestat_set_times(
     (fd, atim, mtim, flags): (i32, i64, i64, i32),
 ) -> WasiResult<Errno> {
     let flags = flags as u32;
-    if flags > u32::from(FSTFLAGS_ALL)
-        || flags & u32::from(FSTFLAG_ATIM | FSTFLAG_ATIM_NOW) == u32::from(FSTFLAG_ATIM | FSTFLAG_ATIM_NOW)
-        || flags & u32::from(FSTFLAG_MTIM | FSTFLAG_MTIM_NOW) == u32::from(FSTFLAG_MTIM | FSTFLAG_MTIM_NOW)
-    {
+    if !valid_timestamp_flags(flags) {
         return Ok(INVAL);
     }
     let descriptor = state_mut(&mut ctx)?.descriptor_mut(fd)?;
@@ -143,7 +140,7 @@ pub(super) fn fd_filestat_set_times(
     if let Resource::Directory(dir) = &descriptor.resource {
         let atime = time_spec(flags as u16, FSTFLAG_ATIM, FSTFLAG_ATIM_NOW, atim as u64);
         let mtime = time_spec(flags as u16, FSTFLAG_MTIM, FSTFLAG_MTIM_NOW, mtim as u64);
-        return Ok(dir.set_times(".", atime, mtime).map_or_else(|error| io_errno(&error), |()| SUCCESS));
+        return Ok(Errno::from_result(dir.set_times(".", atime, mtime)));
     }
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
@@ -151,7 +148,7 @@ pub(super) fn fd_filestat_set_times(
         let access = rustix_time(flags as u16, FSTFLAG_ATIM, FSTFLAG_ATIM_NOW, atim as u64)?;
         let modification = rustix_time(flags as u16, FSTFLAG_MTIM, FSTFLAG_MTIM_NOW, mtim as u64)?;
         let times = rustix::fs::Timestamps { last_access: access, last_modification: modification };
-        Ok(rustix::fs::futimens(file, &times).map_or_else(Errno::from, |()| SUCCESS))
+        Ok(Errno::from_result(rustix::fs::futimens(file, &times)))
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
@@ -198,9 +195,9 @@ fn read_from_fd(
         Resource::Directory(_) => return Ok(ISDIR),
         _ => return Ok(BADF),
     }
-    .map_err(|error| io_errno(&error))?;
+    .map_err(Errno::from)?;
     memory.scatter(ctx.store_mut(), &iovecs, &buffer[..read])?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &(read as u32).to_le_bytes()).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &(read as u32).to_le_bytes())))
 }
 
 pub(super) fn fd_write(ctx: FuncContext<'_>, args: (i32, i32, i32, i32)) -> WasiResult<Errno> {
@@ -238,10 +235,8 @@ fn write_to_fd(
         Resource::Directory(_) => return Ok(ISDIR),
         _ => return Ok(BADF),
     }
-    .map_err(|error| io_errno(&error))?;
-    Ok(memory
-        .write(ctx.store_mut(), result_ptr, &(written as u32).to_le_bytes())
-        .map_or_else(|errno| errno, |()| SUCCESS))
+    .map_err(Errno::from)?;
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &(written as u32).to_le_bytes())))
 }
 
 #[cfg(unix)]
@@ -278,17 +273,17 @@ pub(super) fn fd_seek(
     let descriptor = state_mut(&mut ctx)?.descriptor_mut(fd)?;
     descriptor.require_rights(if whence == 1 && offset == 0 { RIGHT_FD_TELL } else { RIGHT_FD_SEEK })?;
     let Resource::File(file) = &mut descriptor.resource else { return Ok(SPIPE) };
-    let offset = file.seek(position).map_err(|error| io_errno(&error))?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &offset.to_le_bytes()).map_or_else(|errno| errno, |()| SUCCESS))
+    let offset = file.seek(position).map_err(Errno::from)?;
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &offset.to_le_bytes())))
 }
 
 pub(super) fn fd_tell(mut ctx: FuncContext<'_>, (fd, result_ptr): (i32, i32)) -> WasiResult<Errno> {
     let descriptor = state_mut(&mut ctx)?.descriptor_mut(fd)?;
     descriptor.require_rights(RIGHT_FD_TELL)?;
     let Resource::File(file) = &mut descriptor.resource else { return Ok(SPIPE) };
-    let offset = file.stream_position().map_err(|error| io_errno(&error))?;
+    let offset = file.stream_position().map_err(Errno::from)?;
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &offset.to_le_bytes()).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &offset.to_le_bytes())))
 }
 
 pub(super) fn fd_sync(ctx: FuncContext<'_>, fd: i32) -> WasiResult<Errno> {
@@ -303,7 +298,7 @@ fn sync_fd(mut ctx: FuncContext<'_>, fd: i32, data_only: bool) -> WasiResult<Err
     let descriptor = state_mut(&mut ctx)?.descriptor_mut(fd)?;
     descriptor.require_rights(if data_only { RIGHT_FD_DATASYNC } else { RIGHT_FD_SYNC })?;
     let Resource::File(file) = &descriptor.resource else { return Ok(INVAL) };
-    Ok((if data_only { file.sync_data() } else { file.sync_all() }).map_or_else(|error| io_errno(&error), |()| SUCCESS))
+    Ok(Errno::from_result(if data_only { file.sync_data() } else { file.sync_all() }))
 }
 
 pub(super) fn fd_allocate(mut ctx: FuncContext<'_>, (fd, offset, len): (i32, i64, i64)) -> WasiResult<Errno> {
@@ -342,8 +337,7 @@ pub(super) fn fd_advise(
             5 => rustix::fs::Advice::NoReuse,
             _ => unreachable!(),
         };
-        Ok(rustix::fs::fadvise(file, offset as u64, std::num::NonZeroU64::new(len as u64), advice)
-            .map_or_else(Errno::from, |()| SUCCESS))
+        Ok(Errno::from_result(rustix::fs::fadvise(file, offset as u64, std::num::NonZeroU64::new(len as u64), advice)))
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
@@ -359,7 +353,7 @@ pub(super) fn fd_prestat_get(mut ctx: FuncContext<'_>, (fd, result_ptr): (i32, i
     let mut bytes = [0; 8];
     put(&mut bytes, 4, len.to_le_bytes());
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &bytes).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &bytes)))
 }
 
 pub(super) fn fd_prestat_dir_name(
@@ -372,7 +366,7 @@ pub(super) fn fd_prestat_dir_name(
         return Ok(NAMETOOLONG);
     }
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), path_ptr, &path).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), path_ptr, &path)))
 }
 
 pub(super) fn fd_readdir(
@@ -386,14 +380,14 @@ pub(super) fn fd_readdir(
     let descriptor = state(&ctx)?.descriptor(fd)?;
     descriptor.require_rights(RIGHT_FD_READDIR)?;
     let Resource::Directory(dir) = &descriptor.resource else { return Ok(NOTDIR) };
-    let entries = dir.entries().map_err(|error| io_errno(&error))?;
+    let entries = dir.entries().map_err(Errno::from)?;
     let cookie = usize::try_from(cookie as u64).map_err(|_| OVERFLOW)?;
     let mut output = Vec::new();
     output.try_reserve_exact(capacity).map_err(|_| NOMEM)?;
     for (index, entry) in entries.enumerate().skip(cookie) {
-        let entry = entry.map_err(|error| io_errno(&error))?;
+        let entry = entry.map_err(Errno::from)?;
         let name = os_bytes(&entry.file_name());
-        let metadata = entry.full_metadata().map_err(|error| io_errno(&error))?;
+        let metadata = entry.full_metadata().map_err(Errno::from)?;
         let mut header = [0; 24];
         let Some(next) = u64::try_from(index).ok().and_then(|index| index.checked_add(1)) else {
             return Ok(OVERFLOW);
@@ -411,9 +405,7 @@ pub(super) fn fd_readdir(
         }
     }
     memory.write(ctx.store_mut(), buffer_ptr, &output)?;
-    Ok(memory
-        .write(ctx.store_mut(), used_ptr, &(output.len() as u32).to_le_bytes())
-        .map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), used_ptr, &(output.len() as u32).to_le_bytes())))
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]

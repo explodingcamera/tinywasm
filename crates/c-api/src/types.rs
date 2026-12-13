@@ -9,6 +9,21 @@ pub struct wasm_limits_t {
     pub max: u32,
 }
 
+impl wasm_limits_t {
+    fn from_runtime(min: u64, max: Option<u64>) -> Option<Self> {
+        let min = min.try_into().ok()?;
+        let max = match max {
+            Some(max) => max.try_into().ok()?,
+            None => u32::MAX,
+        };
+        Some(Self { min, max })
+    }
+
+    fn declared_max(&self) -> Option<u64> {
+        (self.max != u32::MAX).then_some(self.max as u64)
+    }
+}
+
 #[derive(Clone)]
 pub struct wasm_valtype_t(pub(crate) WasmType);
 
@@ -95,13 +110,7 @@ impl wasm_externtype_t {
         if ty.arch() != MemoryArch::I32 || ty.page_size() != 65536 || ty.shared() {
             return None;
         }
-        Some(Self::Memory(wasm_limits_t {
-            min: ty.page_count_initial().try_into().ok()?,
-            max: match ty.page_count_max_declared() {
-                Some(max) => max.try_into().ok()?,
-                None => u32::MAX,
-            },
-        }))
+        wasm_limits_t::from_runtime(ty.page_count_initial(), ty.page_count_max_declared()).map(Self::Memory)
     }
 
     pub(crate) fn from_table(ty: TableType) -> Option<Self> {
@@ -109,16 +118,8 @@ impl wasm_externtype_t {
             return None;
         }
         value_kind(WasmType::Ref(ty.element_type))?;
-        Some(Self::Table {
-            element: Box::new(wasm_valtype_t(WasmType::Ref(ty.element_type))),
-            limits: wasm_limits_t {
-                min: ty.size_initial.try_into().ok()?,
-                max: match ty.size_max {
-                    Some(max) => max.try_into().ok()?,
-                    None => u32::MAX,
-                },
-            },
-        })
+        let limits = wasm_limits_t::from_runtime(ty.size_initial, ty.size_max)?;
+        Some(Self::Table { element: Box::new(wasm_valtype_t(WasmType::Ref(ty.element_type))), limits })
     }
 
     pub(crate) fn func(&self) -> FuncType {
@@ -136,15 +137,13 @@ impl wasm_externtype_t {
 
     pub(crate) fn memory(&self) -> MemoryType {
         let Self::Memory(limits) = self else { panic!("expected memory type") };
-        MemoryType::default()
-            .with_page_count_initial(limits.min as u64)
-            .with_page_count_max((limits.max != u32::MAX).then_some(limits.max as u64))
+        MemoryType::default().with_page_count_initial(limits.min as u64).with_page_count_max(limits.declared_max())
     }
 
     pub(crate) fn table(&self) -> TableType {
         let Self::Table { element, limits } = self else { panic!("expected table type") };
         let WasmType::Ref(element) = element.0 else { panic!("expected reference type") };
-        TableType::new(element, limits.min as u64, (limits.max != u32::MAX).then_some(limits.max as u64))
+        TableType::new(element, limits.min as u64, limits.declared_max())
     }
 }
 
@@ -166,12 +165,7 @@ owned_type!(wasm_exporttype_t, wasm_exporttype_copy, wasm_exporttype_delete);
 
 macro_rules! type_casts {
     ($kind:literal, $up:ident, $down:ident, $up_const:ident, $down_const:ident) => {
-        export! { pub unsafe extern "C" fn $up(value: *mut wasm_externtype_t) -> *mut wasm_externtype_t { value }}
-        export! { pub unsafe extern "C" fn $up_const(value: *const wasm_externtype_t) -> *const wasm_externtype_t { value }}
-        export! { pub unsafe extern "C" fn $down(value: *mut wasm_externtype_t) -> *mut wasm_externtype_t {
-            if unsafe { value.as_ref() }.is_some_and(|ty| ty.kind() == $kind) { value } else { ptr::null_mut() }
-        }}
-        export! { pub unsafe extern "C" fn $down_const(value: *const wasm_externtype_t) -> *const wasm_externtype_t { unsafe { $down(value.cast_mut()) } }}
+        borrowed_casts!(wasm_externtype_t, $up, $down, $up_const, $down_const, |ty| ty.kind() == $kind);
     };
 }
 type_casts!(

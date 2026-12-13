@@ -320,9 +320,7 @@ impl ModuleInstance {
         Ok(instance)
     }
 
-    /// Get a export by name
-    pub(crate) fn export_addr(&self, name: &str) -> Option<ExternVal> {
-        let export = self.0.exports.iter().find(|e| *e.name == *name)?;
+    fn export_value(&self, export: &Export) -> Option<ExternVal> {
         let addr = match export.kind {
             ExternalKind::Func => self.0.func_addrs.get(export.index),
             ExternalKind::Table => self.0.table_addrs.get(export.index),
@@ -363,14 +361,7 @@ impl ModuleInstance {
     /// ```
     pub fn exports(&self) -> impl Iterator<Item = (&str, ExternItem)> + '_ {
         self.0.exports.iter().map(move |export| {
-            let addr = match export.kind {
-                ExternalKind::Func => self.resolve_func_addr(export.index),
-                ExternalKind::Table => self.resolve_table_addr(export.index),
-                ExternalKind::Memory => self.resolve_mem_addr(export.index),
-                ExternalKind::Global => self.resolve_global_addr(export.index),
-                ExternalKind::Tag => self.resolve_tag_addr(export.index),
-            };
-            let value = ExternVal::new(export.kind, addr);
+            let value = self.export_value(export).unwrap_invariant();
             let item = self.resolve_extern(value).expect("exported extern has a backing");
             (export.name.as_ref(), item)
         })
@@ -378,10 +369,15 @@ impl ModuleInstance {
 
     #[inline]
     fn require_export(&self, name: &str) -> Result<ExternVal> {
-        self.export_addr(name).ok_or_else(|| {
-            cold_path();
-            Error::ExportNotFound(name.to_string())
-        })
+        self.0
+            .exports
+            .iter()
+            .find(|export| *export.name == *name)
+            .and_then(|export| self.export_value(export))
+            .ok_or_else(|| {
+                cold_path();
+                Error::ExportNotFound(name.to_string())
+            })
     }
 
     #[inline]
@@ -511,12 +507,7 @@ impl ModuleInstance {
     ///
     /// Tuples are supported up to arity 20. Use [`Self::func_untyped`] for larger signatures.
     pub fn func<P: IntoWasmValues, R: FromWasmValues>(&self, store: &Store, name: &str) -> Result<FunctionTyped<P, R>> {
-        self.validate_store(store)?;
-        let ExternVal::Func(func_addr) = self.require_export(name)? else {
-            return cold!(Err(Error::InvalidExportType { name: name.into(), expected: "function" }));
-        };
-
-        let func = Function { item: StoreItem::new(self.0.store_id, func_addr), module_id: self.id() };
+        let func = self.func_untyped(store, name)?;
         Self::validate_typed_func::<P, R>(store, &func, name)?;
         Ok(FunctionTyped { func, marker: core::marker::PhantomData })
     }
