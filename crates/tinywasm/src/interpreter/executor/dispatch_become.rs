@@ -8,6 +8,19 @@ use crate::interpreter::simd::NativeVector;
 /// Tail-dispatch handlers.
 struct Tail;
 
+macro_rules! tail_invariant {
+    ($diagnostic:expr) => {{
+        #[cfg(tw_abort_immediate)]
+        {
+            crate::invariant_violated()
+        }
+        #[cfg(not(tw_abort_immediate))]
+        {
+            become $diagnostic
+        }
+    }};
+}
+
 macro_rules! define_tail_dispatch {
     ($abi:literal; $executor:ident, $instr_ptr:ident, $acc32:ident, $acc64:ident, $acc128:ident;
      $($variant:ident $(($($arg:pat),*))? $({ $($field:ident),* })? => $body:expr),* $(,)?) => {
@@ -16,11 +29,11 @@ macro_rules! define_tail_dispatch {
         ) -> ExecResult<()>;
 
         impl Tail {
-                const HANDLERS: [Handler; InstructionOpcode::COUNT] = {
-                    let mut handlers = [Self::Unreachable as Handler; InstructionOpcode::COUNT];
-                    $(handlers[InstructionOpcode::$variant as usize] = Self::$variant;)*
-                    handlers
-                };
+            const HANDLERS: [Handler; InstructionOpcode::COUNT] = {
+                let mut handlers = [Self::Unreachable as Handler; InstructionOpcode::COUNT];
+                $(handlers[InstructionOpcode::$variant as usize] = Self::$variant;)*
+                handlers
+            };
 
             #[inline(always)]
             fn handler_for(opcode: InstructionOpcode) -> Handler {
@@ -47,10 +60,14 @@ macro_rules! define_tail_dispatch {
                     #[allow(unused_imports)]
                     use tinywasm_types::Instruction::*;
                     $(let $variant($($arg),*) = &instruction else {
-                        become Self::handler_mismatch($executor, instructions, $instr_ptr, instruction, *$acc32, f64::from_bits(*$acc64), $acc128.to_native());
+                        tail_invariant!(Self::handler_mismatch(
+                            $executor, instructions, $instr_ptr, instruction, *$acc32, f64::from_bits(*$acc64), $acc128.to_native()
+                        ));
                     };)?
                     $(let $variant { $($field),* } = &instruction else {
-                        become Self::handler_mismatch($executor, instructions, $instr_ptr, instruction, *$acc32, f64::from_bits(*$acc64), $acc128.to_native());
+                        tail_invariant!(Self::handler_mismatch(
+                            $executor, instructions, $instr_ptr, instruction, *$acc32, f64::from_bits(*$acc64), $acc128.to_native()
+                        ));
                     };)?
                     let flow = match execute_instruction!(
                         $executor, $instr_ptr, $acc32, $acc64, $acc128, $body
@@ -58,14 +75,6 @@ macro_rules! define_tail_dispatch {
                         Ok(flow) => flow,
                         Err(error) => return Err($executor.settle_error($instr_ptr, error)),
                     };
-                    if matches!(flow, ExecFlow::Branch(_)) {
-                        let Some(target) = $executor.transition(flow, $instr_ptr) else {
-                            return Ok(());
-                        };
-                        become Self::branch_target(
-                            $executor, instructions, target, instruction, *$acc32, f64::from_bits(*$acc64), $acc128.to_native()
-                        );
-                    }
                     let Some(next_instr_ptr) = $executor.transition(flow, $instr_ptr) else {
                         return Ok(());
                     };
@@ -75,29 +84,17 @@ macro_rules! define_tail_dispatch {
                         instructions
                     };
                     let Some(&next) = instructions.get(next_instr_ptr) else {
-                        become Self::invalid_instr_ptr(
+                        tail_invariant!(Self::invalid_instr_ptr(
                             $executor, instructions, next_instr_ptr, instruction, *$acc32, f64::from_bits(*$acc64), $acc128.to_native()
-                        );
+                        ));
                     };
                     let handler = Self::handler_for(next.opcode());
                     become handler($executor, instructions, next_instr_ptr, next, *$acc32, f64::from_bits(*$acc64), $acc128.to_native());
                 }
             )*
 
-            // Keep taken-branch dispatch separate so LLVM retains the conditional branch.
-            #[inline(never)]
-            extern $abi fn branch_target(
-                executor: &mut Executor<'_>, instructions: &[Instruction], instr_ptr: usize,
-                instruction: Instruction, acc32: u32, acc64: f64, acc128: NativeVector,
-            ) -> ExecResult<()> {
-                let Some(&next) = instructions.get(instr_ptr) else {
-                    become Self::invalid_instr_ptr(executor, instructions, instr_ptr, instruction, acc32, acc64, acc128);
-                };
-                let handler = Self::handler_for(next.opcode());
-                become handler(executor, instructions, instr_ptr, next, acc32, acc64, acc128);
-            }
-
             // Tail-call invariant failures instead of adding diagnostic call frames.
+            #[cfg(not(tw_abort_immediate))]
             #[cold]
             #[inline(never)]
             extern $abi fn handler_mismatch(
@@ -106,6 +103,7 @@ macro_rules! define_tail_dispatch {
                 unreachable!("instruction handler mismatch")
             }
 
+            #[cfg(not(tw_abort_immediate))]
             #[cold]
             #[inline(never)]
             extern $abi fn invalid_instr_ptr(
