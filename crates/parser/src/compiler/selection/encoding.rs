@@ -1,17 +1,44 @@
-//! Operand decoding and encoding, without access to the instruction tail.
 use crate::{Result, compiler::data::FunctionDataBuilder};
 use tinywasm_types::{Instruction, Instruction::*, *};
 
-/// Returns the offset if it fits the inline field and the access uses wasm32 memory zero.
+/// Reads the operation and locals of a 32-bit local/local expression.
+pub(super) fn binop_local_local32(instruction: Instruction) -> Option<(BinOp, LocalAddr, LocalAddr)> {
+    match instruction {
+        I32AddLocalLocal(left, right) => Some((BinOp::IAdd, left, right)),
+        BinOpLocalLocal32(op, left, right) => Some((op, left, right)),
+        _ => None,
+    }
+}
+
+/// Reads the operation and locals of a 64-bit local/local expression.
+pub(super) fn binop_local_local64(instruction: Instruction) -> Option<(BinOp, LocalAddr, LocalAddr)> {
+    match instruction {
+        I64AddLocalLocal(left, right) => Some((BinOp::IAdd, left, right)),
+        BinOpLocalLocal64(op, left, right) => Some((op, left, right)),
+        _ => None,
+    }
+}
+
+/// Packs the three local indices if they fit in the instruction.
+pub(super) fn binop_local_local_arg(op: BinOp, left: u16, right: u16, destination: u16) -> Option<BinOpLocalLocalArg> {
+    Some(BinOpLocalLocalArg {
+        op,
+        left: u8::try_from(left).ok()?,
+        right: u8::try_from(right).ok()?,
+        destination: u8::try_from(destination).ok()?,
+    })
+}
+
+/// Returns an inline offset for unshared wasm32 memory zero.
 pub(super) fn inline_memory_offset<T: TryFrom<u64>>(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<T> {
     let arg = data.operand128(memory.memory_arg_idx);
-    if memory.address64 || arg.memory() != 0 {
+    if !data.lowering.mem0_is_unshared_wasm32 || arg.memory() != 0 {
         return None;
     }
     T::try_from(arg.offset()).ok()
 }
 
-/// Selects a full-width scalar store without materializing either local.
+/// Selects a full-width scalar store that reads both operands directly from locals.
 pub(super) fn scalar_store_locals(
     data: &mut FunctionDataBuilder,
     memory: MemoryArg,
@@ -23,8 +50,8 @@ pub(super) fn scalar_store_locals(
         && let (Ok(address), Ok(value)) = (u8::try_from(address), u8::try_from(value))
     {
         return Ok(Some(match lane {
-            ValueLane::S32 => I32StoreLocalCompact(offset, address, value),
-            ValueLane::S64 => I64StoreLocalCompact(offset, address, value),
+            ValueLane::S32 => I32StoreLocalLocalMem0(offset, address, value),
+            ValueLane::S64 => I64StoreLocalLocalMem0(offset, address, value),
             ValueLane::S128 => unreachable!(),
         }));
     }
@@ -35,9 +62,61 @@ pub(super) fn scalar_store_locals(
     }))
 }
 
+/// Selects a local-address store if its value producer can run before reading the address.
+#[inline]
+pub(super) fn local_acc_store(
+    data: &FunctionDataBuilder,
+    memory: MemoryArg,
+    address: u16,
+    value: Instruction,
+    lane: ValueLane,
+    inline: impl FnOnce(u16, u16) -> Instruction,
+    pooled: impl FnOnce(Operand128Idx<MemoryOperand>, u16) -> Instruction,
+) -> Option<Instruction> {
+    let address_lane = if memory.address64 { ValueLane::S64 } else { ValueLane::S32 };
+    if !value.input_counts().is_some_and(|inputs| inputs.is_empty())
+        || !matches!(value.effects(), InstructionEffects::Operands { output: Some(output), .. } if output == lane)
+        || data.may_write_local(value, address_lane, address)
+    {
+        return None;
+    }
+    Some(match inline_memory_offset(data, memory) {
+        Some(offset) => inline(offset, address),
+        None => pooled(memory.memory_arg_idx, address),
+    })
+}
+
 /// Resolves and compacts a memory operand without allocating a pool entry.
 pub(super) fn compact_memory(data: &FunctionDataBuilder, memory: MemoryArg) -> Option<Operand64<CompactMemoryOperand>> {
     Operand64::try_from_memory(data.operand128(memory.memory_arg_idx), memory.address64)
+}
+
+/// Returns the offset of a pooled load if it targets unshared wasm32 memory zero.
+pub(super) fn compact_mem0_offset<T: TryFrom<u32>>(
+    data: &FunctionDataBuilder,
+    memory: Operand64<CompactMemoryOperand>,
+) -> Option<T> {
+    if data.lowering.mem0_is_unshared_wasm32 && memory.memory() == 0 {
+        return T::try_from(memory.offset()).ok();
+    }
+    None
+}
+
+/// Encodes a fused word update using the memory-zero layout when available.
+pub(super) fn update_memory_local32(
+    data: &mut FunctionDataBuilder,
+    memory: Operand64<CompactMemoryOperand>,
+    op: MemoryUpdateOp,
+    address: u8,
+    value: u16,
+    old: u8,
+) -> Result<Instruction> {
+    if let Some(offset) = compact_mem0_offset(data, memory) {
+        let index = data.push64(Operand64::<Mem0UpdateOperand>::new(offset, address, value, old))?;
+        return Ok(UpdateMemoryLocal32Mem0(PackedOp::new(op, index)));
+    }
+    let index = data.push128(Operand128::<MemoryUpdateOperand>::new(memory, address, value, u16::from(old)))?;
+    Ok(UpdateMemoryLocal32(PackedOp::new(op, index)))
 }
 
 /// Fuses a local load with an operation against a local or the accumulator.
@@ -49,12 +128,12 @@ pub(super) fn load_binop32(
     right: Option<u16>,
 ) -> Result<Instruction> {
     let memory = data.operand64(load.memory_arg_idx);
-    if memory.memory() == 0
-        && !memory.address64()
+    if data.lowering.mem0_is_unshared_wasm32
+        && memory.memory() == 0
         && let (Ok(offset), Ok(local)) = (u16::try_from(memory.offset()), u8::try_from(right.unwrap_or(0)))
     {
         let arg = Mem0LoadBinOpArg { offset, address: load.local1, right: local, kind, op };
-        return Ok(if right.is_some() { LoadLocalBinOpMem0(arg) } else { BinOpLoadLocalRhsMem0(arg) });
+        return Ok(if right.is_some() { LoadLocalBinOp32Mem0(arg) } else { BinOpLoadLocalRhs32Mem0(arg) });
     }
 
     let operand = Operand64::<(u8, u16, u32)>::new(load.local1, right.unwrap_or(0), load.memory_arg_idx.index() as u32);
@@ -69,13 +148,24 @@ pub(super) fn memory_locals(
     local1: u16,
     local2: u16,
 ) -> Result<Option<MemoryLocalArg>> {
+    memory_locals_from_operand(data, data.operand128(memory.memory_arg_idx), memory.address64, local1, local2)
+}
+
+/// Encodes a local memory access before its generic operand has been interned.
+pub(super) fn memory_locals_from_operand(
+    data: &mut FunctionDataBuilder,
+    memory: Operand128<MemoryOperand>,
+    address64: bool,
+    local1: u16,
+    local2: u16,
+) -> Result<Option<MemoryLocalArg>> {
     let (Ok(local1), Ok(local2)) = (u8::try_from(local1), u8::try_from(local2)) else { return Ok(None) };
-    let Some(arg) = compact_memory(data, memory) else { return Ok(None) };
+    let Some(arg) = Operand64::try_from_memory(memory, address64) else { return Ok(None) };
     let memory_arg_idx = data.push64(arg)?;
     Ok(Some(MemoryLocalArg { memory_arg_idx, local1, local2 }))
 }
 
-/// Reuses a producer's saved local when storing without materializing its address.
+/// Uses the saved result and address locals directly for a store.
 pub(super) fn stored_local_result(
     data: &mut FunctionDataBuilder,
     value: Instruction,
@@ -87,7 +177,24 @@ pub(super) fn stored_local_result(
     Ok(memory_locals(data, memory, address, destination)?.map(|arg| (set, arg)))
 }
 
-/// Returns the producer without its accumulator result and the local that retains it.
+/// Returns the instruction with its accumulator result dropped, plus the local that still holds it.
+pub(super) fn local_result(
+    data: &FunctionDataBuilder,
+    value: Instruction,
+    lane: ValueLane,
+) -> Option<(Instruction, u16)> {
+    let set = value.without_result()?;
+    let (
+        InstructionEffects::Operands { inputs: ValueLanes::EMPTY, output: Some(output) },
+        InstructionValueEffect::LocalResult(destination),
+    ) = value.lowering_effects()
+    else {
+        return None;
+    };
+    (output == lane).then(|| (set, data.local_destination(destination)))
+}
+
+/// Reuses a saved result for a store if the producer leaves the address local intact.
 pub(super) fn stored_result(
     data: &FunctionDataBuilder,
     value: Instruction,
@@ -95,14 +202,7 @@ pub(super) fn stored_result(
     memory: MemoryArg,
     lane: ValueLane,
 ) -> Option<(Instruction, u16)> {
-    if value.effects() != (InstructionEffects::Operands { inputs: ValueLanes::EMPTY, output: Some(lane) }) {
-        return None;
-    }
-    let (Some(set), InstructionValueEffect::LocalResult(destination)) = (value.without_result(), value.value_effect())
-    else {
-        return None;
-    };
-    let destination = data.local_destination(destination);
+    let (set, destination) = local_result(data, value, lane)?;
     let address_lane = if memory.address64 { ValueLane::S64 } else { ValueLane::S32 };
     // The address was read before the producer, so an overwritten address cannot be reread.
     if lane == address_lane && address == destination {
@@ -161,7 +261,7 @@ pub(super) fn const64(data: &FunctionDataBuilder, instruction: Instruction) -> O
     }
 }
 
-/// Materializes a literal only when the selected encoding requires an operand index.
+/// Adds a literal to the pool if it doesn't already have an index.
 pub(super) fn pool64(data: &mut FunctionDataBuilder, instruction: Instruction) -> Result<Operand64Idx<i64>> {
     match instruction {
         Const64(index) => Ok(index),
@@ -170,7 +270,7 @@ pub(super) fn pool64(data: &mut FunctionDataBuilder, instruction: Instruction) -
     }
 }
 
-/// Materializes a vector literal only when the selected encoding requires an operand index.
+/// Adds a vector literal to the pool if it doesn't already have an index.
 pub(super) fn pool128(data: &mut FunctionDataBuilder, instruction: Instruction) -> Result<Operand128Idx<[u8; 16]>> {
     match instruction {
         Const128(index) => Ok(index),
@@ -183,7 +283,7 @@ pub(super) fn pool128(data: &mut FunctionDataBuilder, instruction: Instruction) 
 pub(super) fn local_const32(data: &FunctionDataBuilder, instruction: Instruction) -> Option<(BinOp, LocalAddr, u32)> {
     match instruction {
         I32AddLocalConst(arg) => Some((BinOp::IAdd, arg.local, arg.value as u32)),
-        BinOpLocalConstCompact32(arg) => Some((arg.op, u16::from(arg.local), arg.value)),
+        BinOpLocalConstInline32(arg) => Some((arg.op, u16::from(arg.local), arg.value)),
         BinOpLocalConst32(packed) => {
             let arg = data.operand64(packed.index);
             Some((packed.op, arg.a(), arg.b()))
@@ -192,14 +292,50 @@ pub(super) fn local_const32(data: &FunctionDataBuilder, instruction: Instruction
     }
 }
 
-/// Decodes a local-address scalar load, pooling inline operands for stronger fusions.
+/// Encodes a local/constant binop and write, inlining small operands.
+pub(super) fn binop_local_const_write32(
+    data: &mut FunctionDataBuilder,
+    op: BinOp,
+    local: LocalAddr,
+    destination: LocalAddr,
+    value: u32,
+    tee: bool,
+) -> Result<Instruction> {
+    if let (Ok(local), Ok(destination), Ok(value)) =
+        (u8::try_from(local), u8::try_from(destination), i16::try_from(value as i32))
+    {
+        let arg = BinOpLocalConstWrite32 { op, local, destination, value };
+        return Ok(if tee { BinOpLocalConstTeeInline32(arg) } else { BinOpLocalConstSetInline32(arg) });
+    }
+    let arg = PackedOp::new(op, data.push64(Operand64::<(u16, u16, u32)>::new(local, destination, value))?);
+    Ok(if tee { BinOpLocalConstTee32(arg) } else { BinOpLocalConstSet32(arg) })
+}
+
+/// Decodes the source, destination, and immediate of a local/constant tee.
+pub(super) fn local_const_tee32(
+    data: &FunctionDataBuilder,
+    instruction: Instruction,
+) -> (BinOp, LocalAddr, LocalAddr, i32) {
+    match instruction {
+        BinOpLocalConstTeeInline32(arg) => {
+            (arg.op, u16::from(arg.local), u16::from(arg.destination), i32::from(arg.value))
+        }
+        BinOpLocalConstTee32(packed) => {
+            let arg = data.operand64(packed.index);
+            (packed.op, arg.a(), arg.b(), arg.c() as i32)
+        }
+        _ => unreachable!("expected a local/constant tee"),
+    }
+}
+
+/// Reads a scalar load with a local address and pools any inline operand for reuse.
 pub(super) fn local_load32(
     data: &mut FunctionDataBuilder,
     instruction: Instruction,
 ) -> Result<Option<(LoadKind32, MemoryLocalArg)>> {
     Ok(Some(match instruction {
         I32LoadLocal(arg) => (LoadKind32::U32, arg),
-        I32LoadLocalCompact(arg) => {
+        I32LoadLocalMem0(arg) => {
             let Ok(local) = u8::try_from(arg.local) else { return Ok(None) };
             (
                 LoadKind32::U32,
@@ -239,12 +375,27 @@ pub(super) fn cmp_op(instruction: Instruction) -> Option<CmpOp> {
     })
 }
 
+/// Changes a comparison to read its operands in reverse order.
+pub(super) fn swap_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq | CmpOp::Ne => op,
+        CmpOp::LtS => CmpOp::GtS,
+        CmpOp::LtU => CmpOp::GtU,
+        CmpOp::GtS => CmpOp::LtS,
+        CmpOp::GtU => CmpOp::LtU,
+        CmpOp::LeS => CmpOp::GeS,
+        CmpOp::LeU => CmpOp::GeU,
+        CmpOp::GeS => CmpOp::LeS,
+        CmpOp::GeU => CmpOp::LeU,
+    }
+}
+
 /// Applies branch polarity to a preceding integer comparison.
 pub(super) fn branch_cmp(instruction: Instruction, on_zero: bool) -> Option<CmpOp> {
     cmp_op(instruction).map(|op| if on_zero { op.inverse() } else { op })
 }
 
-/// Encodes a float comparison with a constant, keeping branch polarity separate for NaNs.
+/// Encodes a float comparison with a constant. Keep the branch sense separate to handle NaNs.
 pub(super) fn float_const_jump(
     data: &mut FunctionDataBuilder,
     target: u32,
@@ -290,7 +441,7 @@ pub(super) fn local_jump(target: u32, local: u16, on_zero: bool, width64: bool) 
     }
 }
 
-/// Allocates a private target operand for a local/local comparison.
+/// Selects a local/local comparison branch with a relocatable target.
 pub(super) fn jump_cmp_local_local(
     data: &mut FunctionDataBuilder,
     target: u32,
@@ -299,6 +450,12 @@ pub(super) fn jump_cmp_local_local(
     op: CmpOp,
     width64: bool,
 ) -> Result<Instruction> {
+    if !width64
+        && op == CmpOp::Eq
+        && let (Ok(left), Ok(right)) = (u8::try_from(left), u8::try_from(right))
+    {
+        return Ok(JumpIfLocalEqLocal32(TargetLocalPairArg { target_ip: target, left, right }));
+    }
     let index = data.push_target64(Operand64::<(u32, u16, u16)>::new(target, left, right))?;
     Ok(if width64 {
         JumpCmpLocalLocal64(PackedOp::new(op, index))
@@ -307,7 +464,7 @@ pub(super) fn jump_cmp_local_local(
     })
 }
 
-/// Allocates a private target operand for an accumulator/local comparison.
+/// Selects an accumulator/local comparison branch with a relocatable target.
 pub(super) fn jump_cmp_acc_local(
     data: &mut FunctionDataBuilder,
     target: u32,
@@ -315,6 +472,14 @@ pub(super) fn jump_cmp_acc_local(
     op: CmpOp,
     width64: bool,
 ) -> Result<Instruction> {
+    if !width64 {
+        let arg = TargetLocalArg { target_ip: target, local };
+        match op {
+            CmpOp::GeU => return Ok(JumpIfAccGeULocal32(arg)),
+            CmpOp::GtU => return Ok(JumpIfAccGtULocal32(arg)),
+            _ => {}
+        }
+    }
     let index = data.push_target64(Operand64::<(u32, u16)>::new(target, local))?;
     Ok(if width64 { JumpCmpAccLocal64(PackedOp::new(op, index)) } else { JumpCmpAccLocal32(PackedOp::new(op, index)) })
 }
@@ -367,6 +532,11 @@ pub(super) fn jump_cmp_acc_const32(
             _ => {}
         }
     }
+    if op == CmpOp::Ne
+        && let Ok(value) = i16::try_from(value)
+    {
+        return Ok(JumpIfAccNeConst32(TargetI16Arg { target_ip: target, value }));
+    }
     Ok(JumpCmpAccConst32(PackedOp::new(op, data.push_target64(Operand64::<(u32, i32)>::new(target, value))?)))
 }
 
@@ -417,7 +587,7 @@ pub(super) fn update_jump(
     Ok(if global {
         let index = data.push_target128(Operand128::<GlobalUpdateOperand>::new(target, value, address, on_zero))?;
         if delta.is_some() {
-            I32AddGlobalSetConstJump(index)
+            I32AddGlobalConstSetJump(index)
         } else {
             BinOpGlobalConstSetJump32(PackedOp::new(op, index))
         }
@@ -425,7 +595,7 @@ pub(super) fn update_jump(
         let index =
             data.push_target128(Operand128::<LocalUpdateOperand>::new(target, value, address as u16, on_zero))?;
         if delta.is_some() {
-            I32AddLocalSetConstJump(index)
+            I32AddLocalConstSetJump(index)
         } else {
             BinOpLocalConstSetJump32(PackedOp::new(op, index))
         }

@@ -99,6 +99,24 @@ macro_rules! lowering_ops {
                     $instr(operand) $([$family($($rule_arg),*)])?)
             }
         };
+        (@scalar_load [Addr] => [$output:ident]
+            $visit:ident => $generic:ident [$mem0:ident($local:expr, $local_add:expr)]
+        ) => {
+            fn $visit(&mut self, memarg: wasmparser::MemArg) -> Self::Output {
+                let (address, operand, instruction) =
+                    self.scalar_load_instruction(memarg, Instruction::$generic, Instruction::$mem0)?;
+                self.emit_with(&[address], &[ValueLane::$output], instruction, |tail, data| {
+                    super::selection::rules::load(tail, data, $local, $local_add, operand, address)
+                })
+            }
+        };
+        (@scalar_load [Addr] => [$output:ident] $visit:ident => $generic:ident [$mem0:ident()]) => {
+            fn $visit(&mut self, memarg: wasmparser::MemArg) -> Self::Output {
+                let (address, _, instruction) =
+                    self.scalar_load_instruction(memarg, Instruction::$generic, Instruction::$mem0)?;
+                self.emit(&[address], &[ValueLane::$output], instruction)
+            }
+        };
         (@memory_arg $index:ident, $address:ident) => {
             tinywasm_types::MemoryArg { memory_arg_idx: $index, address64: $address == ValueLane::S64 }
         };

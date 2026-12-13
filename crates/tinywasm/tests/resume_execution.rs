@@ -24,6 +24,37 @@ const FIBONACCI_WAT: &str = r#"
 const ADD_WASM: &[u8] = include_bytes!("../../../examples/wasm/add.wasm");
 
 #[test]
+fn local_update_branches_resume() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module
+          (func (export "count") (param $n i64) (result i64)
+            (local $sum i64)
+            (loop $outer
+              (local.set $sum (i64.add (local.get $sum) (local.get $n)))
+              (local.set $n (i64.sub (local.get $n) (i64.const 1)))
+              (br_if $outer (i64.ne (local.get $n) (i64.const 0))))
+            (local.set $n (i64.const 3))
+            (loop $inner
+              (br_if $inner (i64.ne (local.tee $n (i64.sub (local.get $n) (i64.const 1))) (i64.const 0))))
+            (i64.add (local.get $sum) (local.get $n))))"#,
+    )
+    .expect("valid countdown fixture");
+    let module = tinywasm::parse_bytes(&wasm)?;
+    let mut store = tinywasm::Store::default();
+    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+    let count = instance.func::<i64, i64>(&store, "count")?;
+    let mut execution = count.call_resumable(&mut store, 5)?;
+    assert!(matches!(execution.resume_with_fuel(1)?, ExecProgress::Suspended));
+    for _ in 0..32 {
+        if let ExecProgress::Completed(result) = execution.resume_with_fuel(1)? {
+            assert_eq!(result, 15);
+            return Ok(());
+        }
+    }
+    panic!("countdown did not complete");
+}
+
+#[test]
 fn typed_resume_matches_non_budgeted_call() -> Result<()> {
     let wasm = wat::parse_str(FIBONACCI_WAT).expect("valid Fibonacci fixture");
     let module = tinywasm::parse_bytes(&wasm)?;

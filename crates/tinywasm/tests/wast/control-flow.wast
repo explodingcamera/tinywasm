@@ -28,12 +28,71 @@
     end
     i32.const 3
   )
+  (func (export "compare-unsigned-local-bound") (param $index i32) (param $bound i32) (result i32 i32)
+    i32.const 42
+    (if (result i32) (i32.lt_u (i32.shl (local.get $index) (i32.const 1)) (local.get $bound))
+      (then (i32.const 7))
+      (else (i32.const 9))))
+  (func (export "compare-immediate-width") (param $value i32) (result i32 i32)
+    (if (result i32) (i32.eq (i32.add (local.get $value) (local.get $value)) (i32.const -32768))
+      (then (i32.const 1))
+      (else (i32.const 2)))
+    (if (result i32) (i32.eq (i32.add (local.get $value) (local.get $value)) (i32.const 65536))
+      (then (i32.const 3))
+      (else (i32.const 4))))
+  (func (export "compare-unsigned-local64") (param $left i64) (param $right i64) (result i32 i32)
+    (i64.lt_u (local.get $left) (local.get $right))
+    (i64.gt_u (local.get $left) (local.get $right)))
 )
 
 (assert_return (invoke "retained-value-before-update-branch" (i32.const 0) (i32.const 0)) (i32.const 1))
 (assert_return (invoke "retained-value-before-update-branch" (i32.const 1) (i32.const -1)) (i32.const 0))
 (assert_return (invoke "compare-eqz-br-if" (i32.const 1) (i32.const 2)) (i32.const 2))
 (assert_return (invoke "compare-eqz-br-if" (i32.const 2) (i32.const 1)) (i32.const 3))
+(assert_return (invoke "compare-unsigned-local-bound" (i32.const 1) (i32.const 3)) (i32.const 42) (i32.const 7))
+(assert_return (invoke "compare-unsigned-local-bound" (i32.const 1) (i32.const 2)) (i32.const 42) (i32.const 9))
+(assert_return (invoke "compare-unsigned-local-bound" (i32.const 0x40000000) (i32.const 1)) (i32.const 42) (i32.const 9))
+(assert_return (invoke "compare-immediate-width" (i32.const -16384)) (i32.const 1) (i32.const 4))
+(assert_return (invoke "compare-immediate-width" (i32.const 32768)) (i32.const 2) (i32.const 3))
+(assert_return (invoke "compare-unsigned-local64" (i64.const -1) (i64.const 0)) (i32.const 0) (i32.const 1))
+
+;; An update-and-branch compares the stored value, including when it reads the destination.
+(module
+  (func (export "add-local-alias") (param $src i64) (param $step i64) (param $dst i64) (result i32 i64)
+    (if (result i32)
+      (i64.gt_u (local.tee $dst (i64.add (local.get $src) (local.get $step))) (local.get $dst))
+      (then (i32.const 0))
+      (else (i32.const 1)))
+    (local.get $dst))
+  (func (export "add-constant") (param $value i64) (param $bound i64) (result i32 i64)
+    (if (result i32)
+      (i64.gt_u (local.tee $value (i64.add (local.get $value) (i64.const 4294967296))) (local.get $bound))
+      (then (i32.const 0))
+      (else (i32.const 1)))
+    (local.get $value)))
+
+(assert_return (invoke "add-local-alias" (i64.const -2) (i64.const 1) (i64.const 1)) (i32.const 1) (i64.const -1))
+(assert_return (invoke "add-constant" (i64.const -4294967296) (i64.const 0)) (i32.const 1) (i64.const 0))
+(assert_return (invoke "add-constant" (i64.const -4294967297) (i64.const 0)) (i32.const 0) (i64.const -1))
+
+(module
+  (func (export "set32-and-test") (param $value i32) (result i32 i32)
+    (local.set $value (i32.add (local.get $value) (i32.const 1)))
+    (if (result i32) (i32.ne (local.get $value) (i32.const 0))
+      (then (i32.const 1))
+      (else (i32.const 0)))
+    (local.get $value))
+  (func (export "tee64-and-test") (param $value i64) (result i32 i64)
+    (if (result i32)
+      (i64.eq (i64.const 0) (local.tee $value (i64.sub (local.get $value) (i64.const 4294967296))))
+      (then (i32.const 1))
+      (else (i32.const 0)))
+    (local.get $value)))
+
+(assert_return (invoke "set32-and-test" (i32.const -1)) (i32.const 0) (i32.const 0))
+(assert_return (invoke "set32-and-test" (i32.const 2147483647)) (i32.const 1) (i32.const -2147483648))
+(assert_return (invoke "tee64-and-test" (i64.const 4294967296)) (i32.const 1) (i64.const 0))
+(assert_return (invoke "tee64-and-test" (i64.const 4294967295)) (i32.const 0) (i64.const -1))
 
 ;; Bit-test branches mask the shift count and preserve values in the other lane.
 (module

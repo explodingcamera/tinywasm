@@ -116,12 +116,13 @@ impl<'store> Executor<'store> {
     }
 
     #[inline(always)]
-    fn local_memory_base(&self, address64: bool, local: u8) -> ExecResult<usize> {
+    fn local_memory_base(&self, address64: bool, local: impl Into<u16>) -> ExecResult<usize> {
+        let local = local.into();
         if address64 {
-            let base = u64::local_get(&self.value_stack, &self.cf, u16::from(local));
+            let base = u64::local_get(&self.value_stack, &self.cf, local);
             cold_err!(usize::try_from(base).map_err(|_| Trap::MemoryOutOfBounds))
         } else {
-            Ok(u32::local_get(&self.value_stack, &self.cf, u16::from(local)) as usize)
+            Ok(u32::local_get(&self.value_stack, &self.cf, local) as usize)
         }
     }
 
@@ -245,6 +246,15 @@ impl<'store> Executor<'store> {
     }
 
     #[inline(always)]
+    fn exec_i64_add_local_const_set_jump(&mut self, index: Operand128Idx<LocalUpdateOperand64>) -> Option<usize> {
+        let operand = self.operand128(index);
+        let value = i64::local_update(&mut self.value_stack, &self.cf, operand.local(), |value| {
+            value.wrapping_add(operand.value())
+        });
+        ((value == 0) == operand.on_zero()).then_some(operand.target() as usize)
+    }
+
+    #[inline(always)]
     fn exec_binop_local_const_set_jump_cmp_local(
         &mut self,
         packed: PackedOp128<(BinOp, CmpOp), LocalUpdateCmpOperand>,
@@ -272,14 +282,15 @@ impl<'store> Executor<'store> {
     #[inline(always)]
     fn exec_binop_local_const_set_jump_cmp_local64(
         &mut self,
-        packed: PackedOp128<(BinOp, CmpOp), LocalUpdateCmpOperand64>,
+        index: Operand128Idx<LocalUpdateCmpOperand64>,
+        (binop, cmp): (BinOp, CmpOp),
     ) -> Option<usize> {
-        let operand = self.operand128(packed.index);
+        let operand = self.operand128(index);
         let lhs = i64::local_update(&mut self.value_stack, &self.cf, operand.local(), |value| {
-            packed.op.0.exec(value as u64, operand.value() as u64) as i64
+            binop.exec(value as u64, operand.value() as u64) as i64
         });
         let rhs = i64::local_get(&self.value_stack, &self.cf, operand.right());
-        packed.op.1.cmp(lhs, rhs).then_some(operand.target() as usize)
+        cmp.cmp(lhs, rhs).then_some(operand.target() as usize)
     }
 
     #[inline(always)]
@@ -299,15 +310,16 @@ impl<'store> Executor<'store> {
     #[inline(always)]
     fn exec_binop_local_local_set_jump_cmp_local64(
         &mut self,
-        packed: PackedOp128<(BinOp, CmpOp), LocalBinOpCmpOperand>,
+        index: Operand128Idx<LocalBinOpCmpOperand>,
+        (binop, cmp): (BinOp, CmpOp),
     ) -> Option<usize> {
-        let operand = self.operand128(packed.index);
+        let operand = self.operand128(index);
         let left = u64::local_get(&self.value_stack, &self.cf, operand.left());
         let right = u64::local_get(&self.value_stack, &self.cf, operand.right());
-        let value = packed.op.0.exec(left, right) as i64;
+        let value = binop.exec(left, right) as i64;
         i64::local_set(&mut self.value_stack, &self.cf, operand.destination(), value);
         let compared = i64::local_get(&self.value_stack, &self.cf, operand.compared());
-        packed.op.1.cmp(value, compared).then_some(operand.target() as usize)
+        cmp.cmp(value, compared).then_some(operand.target() as usize)
     }
 
     #[inline(always)]
@@ -330,52 +342,68 @@ impl<'store> Executor<'store> {
         instr_ptr: usize,
     ) -> ExecFlow {
         let operand = self.operand128(index);
-        let value = i32::stack_peek(&self.value_stack);
-        let (value, flow) = self.exec_i32_add_self_loop(value, operand.value(), operand.on_zero(), instr_ptr);
-        i32::stack_update(&mut self.value_stack, |_| value);
-        i32::local_set(&mut self.value_stack, &self.cf, operand.local(), value);
+        let value = u32::stack_peek(&self.value_stack);
+        let (value, flow) = self.exec_add_self_loop(value, operand.value() as u32, operand.on_zero(), instr_ptr);
+        u32::stack_update(&mut self.value_stack, |_| value);
+        u32::local_set(&mut self.value_stack, &self.cf, operand.local(), value);
         flow
     }
 
     #[inline(always)]
-    fn exec_i32_add_local_set_const_loop(
+    fn exec_i32_add_local_const_set_loop(
         &mut self,
         index: Operand128Idx<LocalUpdateOperand>,
         instr_ptr: usize,
     ) -> ExecFlow {
         let operand = self.operand128(index);
-        let value = i32::local_get(&self.value_stack, &self.cf, operand.local());
-        let (value, flow) = self.exec_i32_add_self_loop(value, operand.value(), operand.on_zero(), instr_ptr);
-        i32::local_set(&mut self.value_stack, &self.cf, operand.local(), value);
+        let value = u32::local_get(&self.value_stack, &self.cf, operand.local());
+        let (value, flow) = self.exec_add_self_loop(value, operand.value() as u32, operand.on_zero(), instr_ptr);
+        u32::local_set(&mut self.value_stack, &self.cf, operand.local(), value);
         flow
     }
 
     #[inline(always)]
-    fn exec_i32_add_global_set_const_loop(
+    fn exec_i64_add_local_const_set_loop(
+        &mut self,
+        index: Operand128Idx<LocalUpdateOperand64>,
+        instr_ptr: usize,
+    ) -> ExecFlow {
+        let operand = self.operand128(index);
+        let value = u64::local_get(&self.value_stack, &self.cf, operand.local());
+        let (value, flow) = self.exec_add_self_loop(value, operand.value() as u64, operand.on_zero(), instr_ptr);
+        u64::local_set(&mut self.value_stack, &self.cf, operand.local(), value);
+        flow
+    }
+
+    #[inline(always)]
+    fn exec_i32_add_global_const_set_loop(
         &mut self,
         index: Operand128Idx<GlobalUpdateOperand>,
         instr_ptr: usize,
     ) -> ExecFlow {
         let operand = self.operand128(index);
         let global = self.module.resolve_global_addr(operand.global());
-        let value = i32::global_get(&self.state.globals, global);
-        let (value, flow) = self.exec_i32_add_self_loop(value, operand.value(), operand.on_zero(), instr_ptr);
-        i32::global_set(&mut self.state.globals, global, value);
+        let value = u32::global_get(&self.state.globals, global);
+        let (value, flow) = self.exec_add_self_loop(value, operand.value() as u32, operand.on_zero(), instr_ptr);
+        u32::global_set(&mut self.state.globals, global, value);
         flow
     }
 
     #[inline(always)]
-    fn exec_i32_add_self_loop(
+    fn exec_add_self_loop<T: Copy + Default + PartialEq>(
         &mut self,
-        mut value: i32,
-        delta: i32,
+        mut value: T,
+        delta: T,
         on_zero: bool,
         instr_ptr: usize,
-    ) -> (i32, ExecFlow) {
+    ) -> (T, ExecFlow)
+    where
+        BinOp: BinOpExt<T>,
+    {
         // No other instruction observes this self-loop's writes before exit or suspension.
         let flow = loop {
-            value = value.wrapping_add(delta);
-            if (value == 0) != on_zero {
+            value = BinOp::IAdd.exec(value, delta);
+            if (value == T::default()) != on_zero {
                 break ExecFlow::Continue(instr_ptr + 1);
             }
             if self.transition(ExecFlow::Branch(instr_ptr), instr_ptr).is_none() {
@@ -386,7 +414,7 @@ impl<'store> Executor<'store> {
     }
 
     #[inline(always)]
-    fn exec_i32_add_local_set_const_jump_cmp_local(
+    fn exec_i32_add_local_const_set_jump_cmp_local(
         &mut self,
         packed: PackedOp128<CmpOp, LocalUpdateCmpOperand>,
     ) -> Option<usize> {
@@ -715,7 +743,7 @@ impl<'store> Executor<'store> {
         self.cf.instr_ptr = 0;
     }
 
-    fn exec_return_call_self_local_pair32(&mut self, first: u16, second: u16) {
+    fn exec_return_call_self_with_local_pair32(&mut self, first: u16, second: u16) {
         self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
         self.value_stack.restart_locals_from_pair32(self.cf.locals_base, self.func.locals, first, second);
         self.cf.instr_ptr = 0;
@@ -960,16 +988,53 @@ impl<'store> Executor<'store> {
     }
 
     /// Stores a local in wasm32 memory zero using an inline offset.
+    // The parser emits compact memory-zero accesses only for unshared memory.
     #[inline(always)]
-    fn exec_store_local_compact<T: MemValue<N> + InternalValue, const N: usize>(
+    fn load_mem0<T: MemValue<N>, const N: usize>(&mut self, base: usize, offset: u64) -> ExecResult<T> {
+        let bytes = self.state.get_mem_mut(self.mem0).inner.read_fixed_at_offset_mut::<N>(base, offset)?;
+        Ok(T::from_mem_bytes(*bytes))
+    }
+
+    #[inline(always)]
+    fn store_mem0<T: MemValue<N>, const N: usize>(&mut self, base: usize, offset: u64, value: T) -> ExecResult<()> {
+        let bytes = self.state.get_mem_mut(self.mem0).inner.read_fixed_at_offset_mut::<N>(base, offset)?;
+        *bytes = value.to_mem_bytes();
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn exec_store_mem0_locals<T: MemValue<N> + InternalValue, const N: usize>(
         &mut self,
         offset: u16,
         address: u8,
         value: u8,
     ) -> ExecResult<()> {
         let value = T::local_get(&self.value_stack, &self.cf, u16::from(value));
-        let base = Value32::local_get(&self.value_stack, &self.cf, u16::from(address));
-        self.state.store_memory(self.mem0, base as usize, u64::from(offset), value)
+        self.exec_store_mem0_local_address(offset, u16::from(address), value)
+    }
+
+    #[inline(always)]
+    fn exec_store_mem0_local_address<T: MemValue<N>, const N: usize>(
+        &mut self,
+        offset: u16,
+        address: u16,
+        value: T,
+    ) -> ExecResult<()> {
+        let base = Value32::local_get(&self.value_stack, &self.cf, address);
+        self.store_mem0(base as usize, u64::from(offset), value)
+    }
+
+    #[inline(always)]
+    fn exec_store_local_address<T: MemValue<N>, const N: usize>(
+        &mut self,
+        index: Operand128Idx<MemoryOperand>,
+        address: u16,
+        value: T,
+    ) -> ExecResult<()> {
+        let operand = self.operand128(index);
+        let memory = self.mem_addr(MemAddr::from(operand.memory()));
+        let base = self.local_memory_base(operand.address64(), address)?;
+        self.state.store_memory(memory, base, operand.offset(), value)
     }
 
     /// Loads from two local addresses, wrapping their sum at the memory's address width.
@@ -995,9 +1060,9 @@ impl<'store> Executor<'store> {
 
     /// Loads a wasm32 memory-zero value without resolving an operand pool entry.
     #[inline(always)]
-    fn exec_load_local_compact32(&mut self, local: u16, offset: u16) -> ExecResult<u32> {
+    fn exec_load_mem0_local<T: MemValue<N>, const N: usize>(&mut self, local: u16, offset: u16) -> ExecResult<T> {
         let base = Value32::local_get(&self.value_stack, &self.cf, local);
-        self.state.load_memory(self.mem0, base as usize, u64::from(offset))
+        self.load_mem0(base as usize, u64::from(offset))
     }
 
     /// Loads from a scaled local index in wasm32 memory zero.
@@ -1006,7 +1071,7 @@ impl<'store> Executor<'store> {
         let base = Value32::local_get(&self.value_stack, &self.cf, u16::from(base));
         let index = Value32::local_get(&self.value_stack, &self.cf, u16::from(index));
         let address = base.wrapping_add(index.wrapping_shl(u32::from(shift)));
-        self.state.load_memory(self.mem0, address as usize, u64::from(offset))
+        self.load_mem0(address as usize, u64::from(offset))
     }
 
     /// Stores a multiply-add with the same two rounding steps as its guest operations.
@@ -1021,15 +1086,18 @@ impl<'store> Executor<'store> {
         acc32: u32,
         acc64: u64,
     ) -> ExecResult<()> {
+        let value = self.pop_mul_add(right);
+        self.exec_store(memory, value, if N == 8 { ValueLane::S64 } else { ValueLane::S32 }, acc32, acc64)
+    }
+
+    #[inline(always)]
+    fn pop_mul_add<T: InternalValue + core::ops::Add<Output = T> + core::ops::Mul<Output = T>>(
+        &mut self,
+        right: T,
+    ) -> T {
         let left = T::stack_pop(&mut self.value_stack);
         let addend = T::stack_pop(&mut self.value_stack);
-        self.exec_store(
-            memory,
-            addend + left * right,
-            if N == 8 { ValueLane::S64 } else { ValueLane::S32 },
-            acc32,
-            acc64,
-        )
+        addend + left * right
     }
 
     /// Loads and extends a local-address operand for a generic scalar expression.
@@ -1043,37 +1111,29 @@ impl<'store> Executor<'store> {
         let memory = self.operand64(memory);
         let memory_addr = self.mem_addr(u32::from(memory.memory()));
         let base = self.local_memory_base(memory.address64(), address)?;
-        self.exec_load_kind32(kind, memory_addr, base, memory.offset())
+        self.state.with_memory(memory_addr, |mem, _| Self::load_kind32(mem, kind, base, memory.offset()))
     }
 
     #[inline(always)]
-    fn exec_load_kind32(
-        &mut self,
-        kind: LoadKind32,
-        memory_addr: MemAddr,
-        base: usize,
-        offset: u32,
-    ) -> ExecResult<u32> {
-        self.state.with_memory(memory_addr, move |mem, _| {
-            let address =
-                cold_err!(usize::try_from(offset).ok().and_then(|offset| base.checked_add(offset)).ok_or_else(|| {
-                    crate::store::memory_oob(
-                        base,
-                        match kind {
-                            LoadKind32::U32 => 4,
-                            LoadKind32::I8 | LoadKind32::U8 => 1,
-                            LoadKind32::I16 | LoadKind32::U16 => 2,
-                        },
-                        mem.len(),
-                    )
-                }))?;
-            Ok(match kind {
-                LoadKind32::U32 => cold_err!(u32::load_at(mem, address))?,
-                LoadKind32::I8 => cold_err!(i8::load_at(mem, address))? as i32 as u32,
-                LoadKind32::U8 => u32::from(cold_err!(u8::load_at(mem, address))?),
-                LoadKind32::I16 => cold_err!(i16::load_at(mem, address))? as i32 as u32,
-                LoadKind32::U16 => u32::from(cold_err!(u16::load_at(mem, address))?),
-            })
+    fn load_kind32(mem: &MemoryStorage, kind: LoadKind32, base: usize, offset: u32) -> ExecResult<u32> {
+        let address =
+            cold_err!(usize::try_from(offset).ok().and_then(|offset| base.checked_add(offset)).ok_or_else(|| {
+                crate::store::memory_oob(
+                    base,
+                    match kind {
+                        LoadKind32::U32 => 4,
+                        LoadKind32::I8 | LoadKind32::U8 => 1,
+                        LoadKind32::I16 | LoadKind32::U16 => 2,
+                    },
+                    mem.len(),
+                )
+            }))?;
+        Ok(match kind {
+            LoadKind32::U32 => cold_err!(u32::load_at(mem, address))?,
+            LoadKind32::I8 => cold_err!(i8::load_at(mem, address))? as i32 as u32,
+            LoadKind32::U8 => u32::from(cold_err!(u8::load_at(mem, address))?),
+            LoadKind32::I16 => cold_err!(i16::load_at(mem, address))? as i32 as u32,
+            LoadKind32::U16 => u32::from(cold_err!(u16::load_at(mem, address))?),
         })
     }
 
@@ -1092,7 +1152,39 @@ impl<'store> Executor<'store> {
             return self.exec_update_shared_memory_local32(address, base, packed);
         }
         let mem = &mut self.state.get_mem_mut(address).inner;
-        Self::update_memory_local32(mem, &mut self.value_stack, &self.cf, base, arg, packed.op)
+        let bytes = mem.read_fixed_at_offset_mut::<4>(base, u64::from(memory.offset()))?;
+        Self::update_memory_local::<u32, 4>(
+            bytes,
+            &mut self.value_stack,
+            &self.cf,
+            arg.value_local(),
+            arg.old_local(),
+            packed.op,
+        );
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn exec_update_memory_local_mem0<T: InternalValue + MemValue<N>, const N: usize>(
+        &mut self,
+        packed: PackedOp64<MemoryUpdateOp, Mem0UpdateOperand>,
+    ) -> ExecResult<()>
+    where
+        BinOp: BinOpExt<T>,
+    {
+        let arg = self.operand64(packed.index);
+        let base = Value32::local_get(&self.value_stack, &self.cf, u16::from(arg.address()));
+        let mem = &mut self.state.get_mem_mut(self.mem0).inner;
+        let bytes = mem.read_fixed_at_offset_mut::<N>(base as usize, u64::from(arg.offset()))?;
+        Self::update_memory_local::<T, N>(
+            bytes,
+            &mut self.value_stack,
+            &self.cf,
+            arg.value_local(),
+            u16::from(arg.old_local()),
+            packed.op,
+        );
+        Ok(())
     }
 
     #[cfg(feature = "std")]
@@ -1106,29 +1198,38 @@ impl<'store> Executor<'store> {
     ) -> ExecResult<()> {
         let arg = self.operand128(packed.index);
         let mut guard = self.state.get_shared_mem(address).lock();
-        Self::update_memory_local32(&mut guard.inner, &mut self.value_stack, &self.cf, base, arg, packed.op)
+        let bytes = guard.inner.read_fixed_at_offset_mut::<4>(base, u64::from(arg.memory().offset()))?;
+        Self::update_memory_local::<u32, 4>(
+            bytes,
+            &mut self.value_stack,
+            &self.cf,
+            arg.value_local(),
+            arg.old_local(),
+            packed.op,
+        );
+        Ok(())
     }
 
     #[inline(always)]
-    fn update_memory_local32(
-        mem: &mut MemoryStorage,
+    fn update_memory_local<T: InternalValue + MemValue<N>, const N: usize>(
+        bytes: &mut [u8; N],
         stack: &mut ValueStack,
         frame: &CallFrame,
-        base: usize,
-        arg: Operand128<MemoryUpdateOperand>,
+        value_local: LocalAddr,
+        old_local: LocalAddr,
         op: MemoryUpdateOp,
-    ) -> ExecResult<()> {
-        let bytes = mem.read_fixed_at_offset_mut::<4>(base, u64::from(arg.memory().offset()))?;
-        let old = u32::from_le_bytes(*bytes);
+    ) where
+        BinOp: BinOpExt<T>,
+    {
+        let old = T::from_mem_bytes(*bytes);
         let value = match op {
             MemoryUpdateOp::Replace => {
-                Value32::local_set(stack, frame, arg.old_local(), old);
-                Value32::local_get(stack, frame, arg.value_local())
+                T::local_set(stack, frame, old_local, old);
+                T::local_get(stack, frame, value_local)
             }
-            MemoryUpdateOp::BinOp(op) => op.exec(old, Value32::local_get(stack, frame, arg.value_local())),
+            MemoryUpdateOp::BinOp(op) => op.exec(old, T::local_get(stack, frame, value_local)),
         };
-        *bytes = value.to_le_bytes();
-        Ok(())
+        *bytes = value.to_mem_bytes();
     }
 
     #[inline(always)]
@@ -1157,6 +1258,20 @@ impl<'store> Executor<'store> {
         self.state.with_memory_at(mem_addr, base, u64::from(memarg.offset()), move |bytes| {
             *bytes = increment(T::from_mem_bytes(*bytes)).to_mem_bytes();
         })
+    }
+
+    #[inline(always)]
+    fn exec_inc_memory_local_mem0<T: MemValue<N>, const N: usize>(
+        &mut self,
+        offset: u16,
+        address: LocalAddr,
+        increment: impl FnOnce(T) -> T,
+    ) -> ExecResult<()> {
+        let base = Value32::local_get(&self.value_stack, &self.cf, address) as usize;
+        let memory = &mut self.state.get_mem_mut(self.mem0).inner;
+        let bytes = memory.read_fixed_at_offset_mut::<N>(base, u64::from(offset))?;
+        *bytes = increment(T::from_mem_bytes(*bytes)).to_mem_bytes();
+        Ok(())
     }
 
     #[inline(always)]

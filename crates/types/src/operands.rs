@@ -306,6 +306,28 @@ pub struct BinOpLocalCompact32 {
     pub value: u32,
 }
 
+/// An operation with two source locals and a destination encoded inline.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+pub struct BinOpLocalLocalArg {
+    pub op: BinOp,
+    pub left: u8,
+    pub right: u8,
+    pub destination: u8,
+}
+
+/// A binop with an inline source, destination, and sign-extended immediate.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+pub struct BinOpLocalConstWrite32 {
+    pub op: BinOp,
+    pub local: u8,
+    pub destination: u8,
+    pub value: i16,
+}
+
 /// An indexed scalar memory operand with its statically known address width.
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
@@ -344,6 +366,27 @@ pub struct I32LocalArg {
 pub struct TargetLocalArg {
     pub target_ip: u32,
     pub local: LocalAddr,
+}
+
+/// A branch target and a sign-extended immediate stored inline.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct TargetI16Arg {
+    pub target_ip: u32,
+    pub value: i16,
+}
+
+/// A branch target and two small local indices stored inline.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+#[repr(Rust, packed)]
+pub struct TargetLocalPairArg {
+    pub target_ip: u32,
+    pub left: u8,
+    pub right: u8,
 }
 
 /// An operation packed inline with an indexed operand.
@@ -415,7 +458,8 @@ packed_layout!(Operand128 { a: u32 @ 0, b: i64 @ 4, c: u16 @ 12 });
 
 packed_layout! {
     /// Identifies the packed full-width memory operand layout.
-    Operand128, MemoryOperand { offset: u64 @ 0, memory: u32 @ 8 }
+    /// Local-address stores read the address width here so the local index can stay inline.
+    Operand128, MemoryOperand { offset: u64 @ 0, memory: u32 @ 8, address64: bool @ 12 }
 }
 
 packed_layout! {
@@ -436,6 +480,21 @@ packed_layout! {
 packed_layout! {
     /// Identifies a packed local update and branch operand.
     Operand128, LocalUpdateOperand { target: u32 @ 0, value: i32 @ 4, local: u16 @ 8, on_zero: bool @ 10 }
+}
+
+packed_layout! {
+    /// Identifies a packed 64-bit local update and branch operand.
+    Operand128, LocalUpdateOperand64 { target: u32 @ 0, value: i64 @ 4, local: u16 @ 12, on_zero: bool @ 14 }
+}
+
+packed_layout! {
+    /// A branch target and local load operands for unshared wasm32 memory zero.
+    Operand64, Mem0LoadLocalJumpOperand { target: u32 @ 0, offset: u16 @ 4, address: u8 @ 6, destination: u8 @ 7 }
+}
+
+packed_layout! {
+    /// A word update in unshared wasm32 memory zero.
+    Operand64, Mem0UpdateOperand { offset: u32 @ 0, address: u8 @ 4, value_local: u16 @ 5, old_local: u8 @ 7 }
 }
 
 packed_layout! {

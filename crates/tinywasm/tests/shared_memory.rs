@@ -17,6 +17,10 @@ fn shared_memory_is_visible_across_stores() -> TestResult {
             i32.const 0
             i32.const 1
             i32.atomic.rmw.add)
+          (func (export "store") (param $address i32) (param $value i32)
+            (i32.store (local.get $address) (local.get $value)))
+          (func (export "load") (param $address i32) (result i32)
+            (i32.load (local.get $address)))
           (func (export "size") (result i32) memory.size)
           (func (export "grow") (result i32) i32.const 1 memory.grow))
     "#,
@@ -36,6 +40,8 @@ fn shared_memory_is_visible_across_stores() -> TestResult {
     assert_eq!(second.func::<(), i32>(&second_store, "add")?.call(&mut second_store, ())?, 42);
     assert_eq!(memory.lock().read_vec(0, 4)?, 43u32.to_le_bytes());
     assert_eq!(first.memory_shared("memory")?.lock().data()[..4], 43u32.to_le_bytes());
+    first.func::<(i32, i32), ()>(&first_store, "store")?.call(&mut first_store, (4, 17))?;
+    assert_eq!(second.func::<i32, i32>(&second_store, "load")?.call(&mut second_store, 4)?, 17);
 
     {
         let mut guard = memory.lock();

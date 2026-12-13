@@ -14,6 +14,15 @@ enum AggregateFields {
     Array(ValueLane),
 }
 
+/// Module-wide facts used during instruction lowering.
+#[derive(Clone, Copy)]
+pub(super) struct LoweringContext {
+    /// Number of imported memories at the start of the memory index space.
+    pub(super) imported_memories: u32,
+    /// Whether memory zero exists, is unshared, and uses 32-bit addresses.
+    pub(super) mem0_is_unshared_wasm32: bool,
+}
+
 /// Module types and lanes needed to compile functions.
 pub(crate) struct ModuleMetadata {
     signatures: Vec<Option<Signature>>,
@@ -23,7 +32,7 @@ pub(crate) struct ModuleMetadata {
     tables: Vec<ValueLane>,
     tags: Vec<u32>,
     aggregate_fields: Vec<AggregateFields>,
-    pub(super) imported_memories: u32,
+    pub(super) lowering: LoweringContext,
 }
 
 impl ModuleMetadata {
@@ -47,20 +56,27 @@ impl ModuleMetadata {
         let mut functions = Vec::with_capacity(imports.len() + code_type_addrs.len());
         let mut global_sizes = Vec::with_capacity(imports.len() + globals.len());
         let mut memory_sizes = Vec::with_capacity(imports.len() + memories.len());
+        let mut mem0 = memories.first();
         let mut table_sizes = Vec::with_capacity(imports.len() + tables.len());
         let mut tag_types = Vec::with_capacity(imports.len() + tags.len());
-        let imported_memories =
-            imports.iter().filter(|import| matches!(import.kind, ImportKind::Memory(_))).count() as u32;
-
         for import in imports {
             match &import.kind {
                 ImportKind::Function(ty) => functions.push(*ty),
                 ImportKind::Global(ty) => global_sizes.push(ValueLane::from(&ty.ty)),
-                ImportKind::Memory(ty) => memory_sizes.push(Self::address_lane(ty.arch())),
+                ImportKind::Memory(ty) => {
+                    if memory_sizes.is_empty() {
+                        mem0 = Some(ty);
+                    }
+                    memory_sizes.push(Self::address_lane(ty.arch()));
+                }
                 ImportKind::Table(ty) => table_sizes.push(Self::address_lane(ty.arch())),
                 ImportKind::Tag(ty) => tag_types.push(ty.type_idx),
             }
         }
+        let lowering = LoweringContext {
+            imported_memories: memory_sizes.len() as u32,
+            mem0_is_unshared_wasm32: mem0.is_some_and(|ty| ty.arch() == MemoryArch::I32 && !ty.shared()),
+        };
 
         functions.extend_from_slice(code_type_addrs);
         global_sizes.extend(globals.iter().map(|global| ValueLane::from(&global.ty.ty)));
@@ -99,7 +115,7 @@ impl ModuleMetadata {
             tables: table_sizes,
             tags: tag_types,
             aggregate_fields,
-            imported_memories,
+            lowering,
         }
     }
 

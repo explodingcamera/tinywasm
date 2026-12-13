@@ -1,11 +1,10 @@
-//! Ordered rule families selected during streaming lowering.
-//! Scalar arithmetic uses ordinary accumulators and bounded BinOp operand forms.
-//! Local-only forms avoid transient accumulator loads and operand-stack slots.
-
 use super::encoding::*;
 use crate::{
     Result,
-    compiler::{data::FunctionDataBuilder, emitter::PendingTail},
+    compiler::{
+        data::FunctionDataBuilder,
+        emitter::{PendingTail, ValuePrefixRewrite},
+    },
 };
 use tinywasm_types::{Instruction, Instruction::*, *};
 
@@ -35,7 +34,7 @@ pub(crate) fn binary64(tail: &mut PendingTail, data: &mut FunctionDataBuilder, o
     Ok(())
 }
 
-/// Normalizes boolean negations before selecting the strongest conditional rule.
+/// Folds boolean negation into the branch condition before selecting an instruction
 pub(crate) fn conditional(
     tail: &mut PendingTail,
     data: &mut FunctionDataBuilder,
@@ -46,11 +45,71 @@ pub(crate) fn conditional(
         on_zero = !on_zero;
         tail.replace::<2, 1>([if on_zero { JumpIfZero32(target) } else { JumpIfNonZero32(target) }]);
     }
+    // Give explicit comparisons with zero the same branch rules as eqz.
+    if let Some([constant, value, cmp, jump]) = tail.suffix::<4>()
+        && let Some(lane) = zero_comparison(data, constant, cmp)
+        && value.effects() == (InstructionEffects::Operands { inputs: ValueLanes::EMPTY, output: Some(lane) })
+    {
+        tail.replace::<4, 4>([value, constant, cmp, jump]);
+    }
+    if let Some([constant, cmp, _]) = tail.suffix::<3>()
+        && let Some(lane) = zero_comparison(data, constant, cmp)
+    {
+        let branch_on_equal = branch_cmp(cmp, on_zero) == Some(CmpOp::Eq);
+        match lane {
+            ValueLane::S32 => {
+                on_zero = branch_on_equal;
+                let jump = if on_zero { JumpIfZero32(target) } else { JumpIfNonZero32(target) };
+                tail.replace::<3, 1>([jump]);
+            }
+            ValueLane::S64 => {
+                on_zero = !branch_on_equal;
+                let jump = if on_zero { JumpIfZero32(target) } else { JumpIfNonZero32(target) };
+                tail.replace::<3, 2>([I64Eqz, jump]);
+            }
+            ValueLane::S128 => unreachable!(),
+        }
+    }
     conditional_rules(tail, data, on_zero, target)
 }
 
-// Patterns include the incoming instruction. First match wins, including identity replacements.
-macro_rules! families {
+fn zero_comparison(data: &FunctionDataBuilder, constant: Instruction, cmp: Instruction) -> Option<ValueLane> {
+    match cmp {
+        I32Eq | I32Ne if matches!(constant, Const32(0)) => Some(ValueLane::S32),
+        I64Eq | I64Ne if const64(data, constant) == Some(0) => Some(ValueLane::S64),
+        _ => None,
+    }
+}
+
+fn reuse_store_address(tail: &mut PendingTail, data: &FunctionDataBuilder, lane: ValueLane) -> Option<LocalAddr> {
+    tail.rewrite_before_value(lane, |address, values| {
+        let (InstructionEffects::Operands { output: Some(ValueLane::S32), .. }, effect) = address.lowering_effects()
+        else {
+            return None;
+        };
+        let (local, action, saved) = match effect {
+            InstructionValueEffect::Read(ValueSource::Local(local)) => (local, ValuePrefixRewrite::Remove, true),
+            InstructionValueEffect::LocalStore(ValueLane::S32, local) => {
+                (local, ValuePrefixRewrite::Replace(address.without_result()?), true)
+            }
+            InstructionValueEffect::LocalResult(destination) => {
+                (data.local_destination(destination), ValuePrefixRewrite::Replace(address.without_result()?), true)
+            }
+            _ if lane == ValueLane::S64 => {
+                // The value and address fit in separate lanes after delaying this pure calculation.
+                let (BinOp::IAdd | BinOp::ISub, local, _) = local_const32(data, address)? else { return None };
+                (local, ValuePrefixRewrite::MoveAfterValue, false)
+            }
+            _ => return None,
+        };
+        (!values.iter().any(|&value| data.may_write_local(value, ValueLane::S32, local)))
+            .then_some((action, saved.then_some(local)))
+    })
+    .flatten()
+}
+
+// Patterns include the incoming instruction. The first match wins.
+macro_rules! selection_rules {
     ($($name:ident($tail:ident, $data:ident $(, $arg:ident: $ty:ty)*) {
         $([$($pattern:pat),+ $(,)?] $(if ($($guard:tt)+))? => $replacement:expr),+ $(,)?
     })*) => {$(
@@ -62,7 +121,8 @@ macro_rules! families {
                 if let Some([$($pattern),+]) = $tail.suffix::<{ [$(stringify!($pattern)),+].len() }>()
                     $( && $($guard)+ )?
                 {
-                    $tail.replace::<{ [$(stringify!($pattern)),+].len() }, _>($replacement);
+                    let replacement = $replacement;
+                    $tail.replace::<{ [$(stringify!($pattern)),+].len() }, _>(replacement);
                     return Ok(());
                 }
             )+
@@ -72,7 +132,7 @@ macro_rules! families {
 }
 
 #[rustfmt::skip]
-families! {
+selection_rules! {
     binary32_rules(tail, data, op: BinOp) {
         [Const32(left), Const32(right), _]
             if (let Some(value) = fold32(op, left as u32, right as u32)) => [Const32(value as i32)],
@@ -83,35 +143,37 @@ families! {
             [I32XorLocalRotlConst(local, (if op == BinOp::IRotr { value.wrapping_neg() } else { value }) as u8 & 31)],
         [BinOpLocalLocal32(BinOp::IXor, left, right), Const32(value), _] if (matches!(op, BinOp::IRotl | BinOp::IRotr)) =>
             [I32XorLocalLocalRotlConst(left, right, (if op == BinOp::IRotr { value.wrapping_neg() } else { value }) as u8 & 31)],
-        [expr @ (BinOpLocalConstCompact32(_) | BinOpLocalConst32(_)), I32ShlConst(shift), _]
+        [expr @ (BinOpLocalConstInline32(_) | BinOpLocalConst32(_)), I32ShlConst(shift), _]
             if (op == BinOp::IAdd && let Some((BinOp::IAnd, local, mask)) = local_const32(data, expr)) =>
             [I32AddLocalAndShl(PackedOp::new((shift & 31) as u8,
                 data.push64(Operand64::<(u16, u32)>::new(local, mask))?))],
-        [load @ (I32LoadLocal(_) | I32LoadLocalCompact(_) | I32Load8SLocal(_) | I32Load8ULocal(_) | I32Load16SLocal(_) | I32Load16ULocal(_)), LocalGet32(right), _]
+        [load @ (I32LoadLocal(_) | I32LoadLocalMem0(_) | I32Load8SLocal(_) | I32Load8ULocal(_) | I32Load16SLocal(_) | I32Load16ULocal(_)), LocalGet32(right), _]
             if (let Some((kind, arg)) = local_load32(data, load)?) =>
             [load_binop32(data, kind, op, arg, Some(right))?],
-        [load @ (I32LoadLocal(_) | I32LoadLocalCompact(_) | I32Load8SLocal(_) | I32Load8ULocal(_) | I32Load16SLocal(_) | I32Load16ULocal(_)), _]
+        [load @ (I32LoadLocal(_) | I32LoadLocalMem0(_) | I32Load8SLocal(_) | I32Load8ULocal(_) | I32Load16SLocal(_) | I32Load16ULocal(_)), _]
             if (let Some((kind, arg)) = local_load32(data, load)?) =>
             [load_binop32(data, kind, op, arg, None)?],
-        [expr @ (BinOpLocalConstCompact32(_) | BinOpLocalConst32(_)), _]
+        [expr @ (BinOpLocalConstInline32(_) | BinOpLocalConst32(_)), _]
             if (op == BinOp::IAdd && let Some((BinOp::IShl, local, shift)) = local_const32(data, expr)) =>
             [I32AddLocalShl(local, (shift & 31) as u8)],
         [I32AddLocalConst(arg), _] => [BinOpLocalConstRhs32(PackedOp::new((op, BinOp::IAdd),
             data.push64(Operand64::<(u16, u32)>::new(arg.local, arg.value as u32))?))],
-        [BinOpLocalConstCompact32(arg), _] => [BinOpLocalConstRhs32(PackedOp::new((op, arg.op),
+        [BinOpLocalConstInline32(arg), _] => [BinOpLocalConstRhs32(PackedOp::new((op, arg.op),
             data.push64(Operand64::<(u16, u32)>::new(u16::from(arg.local), arg.value))?))],
         [BinOpLocalConst32(arg), _] => [BinOpLocalConstRhs32(PackedOp::new((op, arg.op), arg.index))],
-        [BinOpLocalLocal32(inner, left, right), _] => [BinOpLocalLocalRhs32(op, inner, left, right)],
+        [expr, _] if (let Some((inner, left, right)) = binop_local_local32(expr)) =>
+            [BinOpLocalLocalRhs32(op, inner, left, right)],
+        [LocalGet32(left), LocalGet32(right), _] if (op == BinOp::IAdd) => [I32AddLocalLocal(left, right)],
         [LocalGet32(left), LocalGet32(right), _] => [BinOpLocalLocal32(op, left, right)],
         [LocalGet32(local), Const32(value), _] if (op == BinOp::IAdd) =>
             [I32AddLocalConst(I32LocalArg { local, value })],
         [Const32(value), LocalGet32(local), _] if (op == BinOp::IAdd) =>
             [I32AddLocalConst(I32LocalArg { local, value })],
         [LocalGet32(local), Const32(value), _] if (let Ok(local) = u8::try_from(local)) =>
-            [BinOpLocalConstCompact32(BinOpLocalCompact32 { op, local, value: value as u32 })],
+            [BinOpLocalConstInline32(BinOpLocalCompact32 { op, local, value: value as u32 })],
         [Const32(value), LocalGet32(local), _] if (matches!(op, BinOp::IAdd | BinOp::IMul | BinOp::IAnd | BinOp::IOr | BinOp::IXor)
             && let Ok(local) = u8::try_from(local)) =>
-            [BinOpLocalConstCompact32(BinOpLocalCompact32 { op, local, value: value as u32 })],
+            [BinOpLocalConstInline32(BinOpLocalCompact32 { op, local, value: value as u32 })],
         [LocalGet32(local), Const32(value), _] => [BinOpLocalConst32(PackedOp::new(op,
             data.push64(Operand64::<(u16, u32)>::new(local, value as u32))?))],
         [Const32(value), LocalGet32(local), _] if (matches!(op, BinOp::IAdd | BinOp::IMul | BinOp::IAnd | BinOp::IOr | BinOp::IXor)) =>
@@ -149,7 +211,9 @@ families! {
             if (op == BinOp::IAdd && mask.op == BinOp::IAnd && shift.op == BinOp::IShl) =>
             [I64AddLocalAndShl(PackedOp::new((data.operand64(shift.index).value() & 63) as u8, mask.index))],
         [BinOpLocalConst64(arg), _] => [BinOpLocalConstRhs64(PackedOp::new((op, arg.op), arg.index))],
-        [BinOpLocalLocal64(inner, left, right), _] => [BinOpLocalLocalRhs64(op, inner, left, right)],
+        [expr, _] if (let Some((inner, left, right)) = binop_local_local64(expr)) =>
+            [BinOpLocalLocalRhs64(op, inner, left, right)],
+        [LocalGet64(left), LocalGet64(right), _] if (op == BinOp::IAdd) => [I64AddLocalLocal(left, right)],
         [LocalGet64(left), LocalGet64(right), _] => [BinOpLocalLocal64(op, left, right)],
         [LocalGet64(local), constant, _] if (let Some(value) = const64(data, constant)) =>
             [BinOpLocalConst64(PackedOp::new(op, data.push128(Operand128::<(u16, u64)>::new(local, value as u64))?))],
@@ -180,8 +244,16 @@ families! {
         [left @ (Const64(_) | Const64Imm(_)), right @ (Const64(_) | Const64Imm(_)), _]
             if (let (Some(left), Some(right)) = (const64(data, left), const64(data, right))) =>
             [Const32(i32::from(compare64(op, left as u64, right as u64)))],
-        [LocalGet32(a), LocalGet32(b), _] => [CmpLocalLocal32(op, a, b)],
-        [LocalGet64(a), LocalGet64(b), _] => [CmpLocalLocal64(op, a, b)],
+        [LocalGet32(a), LocalGet32(b), _] => [match op {
+            CmpOp::LtU => I32LtULocalLocal(a, b),
+            CmpOp::GtU => I32LtULocalLocal(b, a),
+            _ => CmpLocalLocal32(op, a, b),
+        }],
+        [LocalGet64(a), LocalGet64(b), _] => [match op {
+            CmpOp::LtU => I64LtULocalLocal(a, b),
+            CmpOp::GtU => I64LtULocalLocal(b, a),
+            _ => CmpLocalLocal64(op, a, b),
+        }],
     }
     eqz32(tail, data) {
         [Const32(value), _] => [Const32(i32::from(value == 0))],
@@ -200,39 +272,46 @@ families! {
         }],
     }
     store32(tail, data, memory: MemoryArg) {
-        [F32Mul, F32Add, _] => [F32MulAddStore(memory)],
+        [F32Mul, F32Add, _] => [inline_memory_offset(data, memory).map_or(F32MulAddStore(memory), F32MulAddStoreMem0)],
+        [I32LoadLocalSetMem0(offset, address, old), LocalGet32(dst), LocalGet32(value), _]
+            if (address == dst && address != old && let Ok(address) = u8::try_from(address)
+                && let Ok(old) = u8::try_from(old) && inline_memory_offset(data, memory) == Some(offset)) =>
+            [UpdateMemoryLocal32Mem0(PackedOp::new(MemoryUpdateOp::Replace,
+                data.push64(Operand64::<Mem0UpdateOperand>::new(u32::from(offset), address, value, old))?))],
         [I32LoadLocalSet(old), LocalGet32(address) | LocalGet64(address), LocalGet32(value), _]
             if (address == u16::from(old.local1) && (memory.address64 || old.local2 != old.local1)
                 && compact_memory(data, memory) == Some(data.operand64(old.memory_arg_idx))) =>
-            [UpdateMemoryLocal32(PackedOp::new(MemoryUpdateOp::Replace,
-                data.push128(Operand128::<MemoryUpdateOperand>::new(data.operand64(old.memory_arg_idx), old.local1, value, u16::from(old.local2)))?))],
+            [update_memory_local32(data, data.operand64(old.memory_arg_idx), MemoryUpdateOp::Replace,
+                old.local1, value, old.local2)?],
         [LocalGet32(address) | LocalGet64(address), LoadLocalBinOp32(packed), _]
             if (packed.op.0 == LoadKind32::U32 && let arg = data.operand64(packed.index)
                 && address == u16::from(arg.a()) && let index = Operand64Idx::<CompactMemoryOperand>::new(arg.c())
                 && compact_memory(data, memory) == Some(data.operand64(index))) =>
-            [UpdateMemoryLocal32(PackedOp::new(MemoryUpdateOp::BinOp(packed.op.1), data.push128(
-                Operand128::<MemoryUpdateOperand>::new(data.operand64(index), arg.a(), arg.b(), 0))?))],
-        [LocalGet32(address), LoadLocalBinOpMem0(arg), _]
+            [update_memory_local32(data, data.operand64(index), MemoryUpdateOp::BinOp(packed.op.1), arg.a(), arg.b(), 0)?],
+        [LocalGet32(address), LoadLocalBinOp32Mem0(arg), _]
             if (arg.kind == LoadKind32::U32 && address == u16::from(arg.address)
                 && inline_memory_offset(data, memory) == Some(arg.offset)) =>
-            [UpdateMemoryLocal32(PackedOp::new(MemoryUpdateOp::BinOp(arg.op), data.push128(
-                Operand128::<MemoryUpdateOperand>::new(
-                    Operand64::<CompactMemoryOperand>::new(u32::from(arg.offset), 0, false),
-                    arg.address, u16::from(arg.right), 0))?))],
+            [update_memory_local32(data, Operand64::<CompactMemoryOperand>::new(u32::from(arg.offset), 0, false),
+                MemoryUpdateOp::BinOp(arg.op), arg.address, u16::from(arg.right), 0)?],
         [Select32, _] => [SelectStore32(memory)],
         [LocalGet32(addr) | LocalGet64(addr), I32LoadLocal(arg), I32AddConst(1), _]
             if (addr == u16::from(arg.local1)
                 && compact_memory(data, memory) == Some(data.operand64(arg.memory_arg_idx))) => [IncMemoryLocal32(arg)],
-        [LocalGet32(addr), I32LoadLocalCompact(load), I32AddConst(1), _]
-            if (addr == load.local && inline_memory_offset(data, memory) == Some(load.offset)
-                && let Some(arg) = memory_locals(data, memory, addr, 0)?) => [IncMemoryLocal32(arg)],
+        [LocalGet32(addr), I32LoadLocalMem0(load), I32AddConst(1), _]
+            if (addr == load.local && inline_memory_offset(data, memory) == Some(load.offset)) =>
+            [IncMemoryLocal32Mem0(load.offset, addr)],
         [LocalGet32(addr) | LocalGet64(addr), LocalGet32(value), _]
             if (let Some(store) = scalar_store_locals(data, memory, addr, value, ValueLane::S32)?) => [store],
         [LocalGet32(address) | LocalGet64(address), value, _]
             if (let Some((set, result)) = stored_result(data, value, address, memory, ValueLane::S32)
                 && let Some(store) = scalar_store_locals(data, memory, address, result, ValueLane::S32)?) =>
             [set, store],
-        [_] if (let Some(offset) = inline_memory_offset(data, memory)) => [I32StoreMem0(offset)],
+        [LocalGet32(address) | LocalGet64(address), value, _]
+            if (let Some(store) = local_acc_store(data, memory, address, value, ValueLane::S32,
+                I32StoreLocalAccMem0, I32StoreLocalAcc)) => [value, store],
+        [_] if (let Some(offset) = inline_memory_offset(data, memory)) =>
+            [reuse_store_address(tail, data, ValueLane::S32)
+                .map_or(I32StoreMem0(offset), |local| I32StoreLocalAccMem0(offset, local))],
     }
     store64(tail, data, memory: MemoryArg) {
         // The load and tee touch only the value lane after consuming the source address.
@@ -241,7 +320,21 @@ families! {
             if (!memory.address64 && (matches!(load, I64LoadMem0(_))
                 || matches!(load, I64Load(arg) | F64Load(arg) if !arg.address64))) =>
             [source, load, tee, address, inline_memory_offset(data, memory).map_or(store, I64StoreMem0)],
-        [F64Mul, F64Add, _] => [F64MulAddStore(memory)],
+        [F64Mul, F64Add, _] => [inline_memory_offset(data, memory).map_or(F64MulAddStore(memory), F64MulAddStoreMem0)],
+        [I64LoadLocalSetMem0(offset, address, old), LocalGet32(dst), LocalGet64(value), _]
+            if (address == dst && let Ok(address) = u8::try_from(address)
+                && let Ok(old) = u8::try_from(old) && inline_memory_offset(data, memory) == Some(offset)) =>
+            [UpdateMemoryLocal64Mem0(PackedOp::new(MemoryUpdateOp::Replace,
+                data.push64(Operand64::<Mem0UpdateOperand>::new(u32::from(offset), address, value, old))?))],
+        [LocalGet32(address), I64LoadLocal(load), BinOpLocal64(op, right), _]
+            if (address == u16::from(load.local1) && let Some(offset) = inline_memory_offset::<u32>(data, memory)
+                && compact_mem0_offset(data, data.operand64(load.memory_arg_idx)) == Some(offset)) =>
+            [UpdateMemoryLocal64Mem0(PackedOp::new(MemoryUpdateOp::BinOp(op),
+                data.push64(Operand64::<Mem0UpdateOperand>::new(offset, load.local1, right, 0))?))],
+        [LocalGet32(addr), I64LoadLocal(arg), I64AddConst(one), _]
+            if (addr == u16::from(arg.local1) && let Some(offset) = inline_memory_offset::<u16>(data, memory)
+                && compact_mem0_offset(data, data.operand64(arg.memory_arg_idx)) == Some(offset)
+                && data.operand64(one).value() == 1) => [IncMemoryLocal64Mem0(offset, addr)],
         [Select64, _] => [SelectStore64(memory.memory_arg_idx)],
         [LocalGet32(addr) | LocalGet64(addr), I64LoadLocal(arg), I64AddConst(one), _]
             if (compact_memory(data, memory) == Some(data.operand64(arg.memory_arg_idx))
@@ -253,13 +346,18 @@ families! {
             if (let Some((set, result)) = stored_result(data, value, address, memory, ValueLane::S64)
                 && let Some(store) = scalar_store_locals(data, memory, address, result, ValueLane::S64)?) =>
             [set, store],
-        [_] if (let Some(offset) = inline_memory_offset(data, memory)) => [I64StoreMem0(offset)],
+        [LocalGet32(address) | LocalGet64(address), value, _]
+            if (let Some(store) = local_acc_store(data, memory, address, value, ValueLane::S64,
+                I64StoreLocalAccMem0, I64StoreLocalAcc)) => [value, store],
+        [_] if (let Some(offset) = inline_memory_offset(data, memory)) =>
+            [reuse_store_address(tail, data, ValueLane::S64)
+                .map_or(I64StoreMem0(offset), |local| I64StoreLocalAccMem0(offset, local))],
     }
     store_local(tail, data, make: fn(MemoryLocalArg) -> Instruction, width64: bool, memory: MemoryArg) {
-        [BinOpLocalLocal32(BinOp::IAdd, dst, index), I32Load8ULocalAddCompact(0, src, src_index), I32Store8(_)]
+        [I32AddLocalLocal(dst, index), I32Load8ULocalAddMem0(0, src, src_index), I32Store8(_)]
             if (index == u16::from(src_index) && let Ok(dst) = u8::try_from(dst)
                 && inline_memory_offset(data, memory) == Some(0u16)) =>
-            [CopyByteLocalAdd(dst, src, src_index)],
+            [CopyByteLocalAddMem0(dst, src, src_index)],
         [LocalGet32(addr) | LocalGet64(addr), value @ (LocalGet32(_) | LocalGet64(_)), _]
             if (let local = match value { LocalGet32(local) if !width64 => Some(local), LocalGet64(local) if width64 => Some(local), _ => None }
                 && let Some(value) = local
@@ -267,6 +365,14 @@ families! {
         [LocalGet32(address) | LocalGet64(address), value, _]
             if (let Some((set, arg)) = stored_local_result(data, value, address, memory,
                 if width64 { ValueLane::S64 } else { ValueLane::S32 })?) => [set, make(arg)],
+        [LocalGet32(address) | LocalGet64(address), value, I32Store8(_)]
+            if (let Some(store) = local_acc_store(data, memory, address, value, ValueLane::S32,
+                I32Store8LocalAccMem0, I32Store8LocalAcc)) => [value, store],
+        [LocalGet32(address) | LocalGet64(address), value, I32Store16(_)]
+            if (let Some(store) = local_acc_store(data, memory, address, value, ValueLane::S32,
+                I32Store16LocalAccMem0, I32Store16LocalAcc)) => [value, store],
+        [I32Store8(_)] if (let Some(offset) = inline_memory_offset(data, memory)) => [I32Store8Mem0(offset)],
+        [I32Store16(_)] if (let Some(offset) = inline_memory_offset(data, memory)) => [I32Store16Mem0(offset)],
     }
     memory_fill(tail, data, memory: u32) {
         [Const32(value), Const32(size), _] => [MemoryFillConst(data.push128(Operand128::<MemoryFillOperand>::new(memory, value as u8, size))?)],
@@ -276,52 +382,70 @@ families! {
     global_get128(tail, data, dst: u32) { [GlobalSet128(src), _] if (src == dst) => [GlobalTee128(src)] }
     local_get32(tail, data, dst: u16) {
         [BinOpLocalSet32(op, local, target), _] if (target == dst) => [BinOpLocalTee32(op, local, dst)],
-        [BinOpLocalLocalSet32(packed), _] if (data.operand64(packed.index).c() == dst) => [BinOpLocalLocalTee32(packed)],
+        [BinOpLocalLocalSet32(arg), _] if (u16::from(arg.destination) == dst) => [BinOpLocalLocalTee32(arg)],
+        [BinOpLocalConstSetInline32(arg), _] if (u16::from(arg.destination) == dst) => [BinOpLocalConstTeeInline32(arg)],
         [BinOpLocalConstSet32(packed), _] if (data.operand64(packed.index).b() == dst) => [BinOpLocalConstTee32(packed)],
+        [I32LoadLocalSet(arg), _] if (u16::from(arg.local2) == dst) => [I32LoadLocalTee(arg)],
+        [I32Load8SLocalSet(arg), _] if (u16::from(arg.local2) == dst) => [I32Load8SLocalTee(arg)],
+        [I32Load8ULocalSet(arg), _] if (u16::from(arg.local2) == dst) => [I32Load8ULocalTee(arg)],
+        [I32Load16SLocalSet(arg), _] if (u16::from(arg.local2) == dst) => [I32Load16SLocalTee(arg)],
+        [I32Load16ULocalSet(arg), _] if (u16::from(arg.local2) == dst) => [I32Load16ULocalTee(arg)],
+        [I32LoadLocalSetMem0(offset, address, local), _] if (local == dst) => [I32LoadLocalTeeMem0(offset, address, dst)],
+        [I32Load8ULocalSetMem0(offset, address, local), _] if (local == dst) => [I32Load8ULocalTeeMem0(offset, address, dst)],
         [LocalSet32(src), _] if (src == dst) => [LocalTee32(src)],
     }
     local_get64(tail, data, dst: u16) {
         [BinOpLocalSet64(op, local, target), _] if (target == dst) => [BinOpLocalTee64(op, local, dst)],
-        [BinOpLocalLocalSet64(packed), _] if (data.operand64(packed.index).c() == dst) => [BinOpLocalLocalTee64(packed)],
+        [BinOpLocalLocalSet64(arg), _] if (u16::from(arg.destination) == dst) => [BinOpLocalLocalTee64(arg)],
         [BinOpLocalConstSet64(packed), _] if (data.operand128(packed.index).b() == dst) => [BinOpLocalConstTee64(packed)],
+        [I64LoadLocalSet(arg), _] if (u16::from(arg.local2) == dst) => [I64LoadLocalTee(arg)],
+        [I64LoadLocalSetMem0(offset, address, local), _] if (local == dst) => [I64LoadLocalTeeMem0(offset, address, dst)],
         [LocalSet64(src), _] if (src == dst) => [LocalTee64(src)],
     }
-    local_get128(tail, data, dst: u16) { [LocalSet128(src), _] if (src == dst) => [LocalTee128(src)] }
+    local_get128(tail, data, dst: u16) {
+        [V128LoadLocalSet(arg), _] if (u16::from(arg.local2) == dst) => [V128LoadLocalTee(arg)],
+        [LocalSet128(src), _] if (src == dst) => [LocalTee128(src)],
+    }
     local_set32(tail, data, dst: u16) {
         [I32Mul, I32AddLocal(acc), _] if (acc == dst) => [I32MulAddLocal(dst)],
         [F32Mul, BinOpLocal32(BinOp::FAdd, acc), _] if (acc == dst) => [F32MulAddLocal(dst)],
-        [I32AddLocalConst(arg), _] if (arg.local == dst) => [I32AddLocalSetConst(arg)],
-        [I32AddLocalConst(arg), _] => [BinOpLocalConstSet32(PackedOp::new(BinOp::IAdd,
-            data.push64(Operand64::<(u16, u16, u32)>::new(arg.local, dst, arg.value as u32))?))],
+        [I32AddLocalConst(arg), _] if (arg.local == dst) => [I32AddLocalConstSet(arg)],
         [LocalCopy32(first, target), LocalGet32(second), _]
             if (second != dst && let (Ok(first), Ok(target), Ok(second), Ok(dst)) =
                 (u8::try_from(first), u8::try_from(target), u8::try_from(second), u8::try_from(dst))) =>
             [LocalCopyPair32(first, target, second, dst)],
-        [BinOpLocalConstCompact32(arg), _] if (u16::from(arg.local) == dst && let Some(value) = arg.op.inc_delta(arg.value as i32)) =>
-            [I32AddLocalSetConst(I32LocalArg { value, local: dst })],
-        [BinOpLocalConstCompact32(arg), _] => [BinOpLocalConstSet32(PackedOp::new(arg.op,
-            data.push64(Operand64::<(u16, u16, u32)>::new(u16::from(arg.local), dst, arg.value))?))],
-        [BinOpLocalLocal32(op, left, right), _] => [BinOpLocalLocalSet32(PackedOp::new(op,
-            data.push64(Operand64::<(u16, u16, u16)>::new(left, right, dst))?))],
+        [BinOpLocalConstInline32(arg), _] if (u16::from(arg.local) == dst && let Some(value) = arg.op.inc_delta(arg.value as i32)) =>
+            [I32AddLocalConstSet(I32LocalArg { value, local: dst })],
+        [expr, _] if (let Some((op, left, right)) = binop_local_local32(expr)
+            && let Some(arg) = binop_local_local_arg(op, left, right, dst)) =>
+            [BinOpLocalLocalSet32(arg)],
         [BinOpLocalConst32(packed), _] if (let arg = data.operand64(packed.index)
-            && arg.a() == dst && let Some(value) = packed.op.inc_delta(arg.b() as i32)) => [I32AddLocalSetConst(I32LocalArg { value, local: dst })],
-        [BinOpLocalConst32(packed), _] => [{ let arg = data.operand64(packed.index);
-            BinOpLocalConstSet32(PackedOp::new(packed.op, data.push64(Operand64::<(u16, u16, u32)>::new(arg.a(), dst, arg.b()))?)) }],
+            && arg.a() == dst && let Some(value) = packed.op.inc_delta(arg.b() as i32)) => [I32AddLocalConstSet(I32LocalArg { value, local: dst })],
+        [expr, _] if (let Some((op, local, value)) = local_const32(data, expr)) =>
+            [binop_local_const_write32(data, op, local, dst, value, false)?],
         [BinOpLocal32(op, local), _] => [BinOpLocalSet32(op, local, dst)],
         [I32AddLocal(local), _] => [BinOpLocalSet32(BinOp::IAdd, local, dst)],
-        [LocalGet32(src), I32AddConst(value), _] if (src == dst) => [I32AddLocalSetConst(I32LocalArg { value, local: dst })],
+        [LocalGet32(src), I32AddConst(value), _] if (src == dst) => [I32AddLocalConstSet(I32LocalArg { value, local: dst })],
         [LocalGet32(src), _] if (src == dst) => [],
         [LocalGet32(src), _] => [LocalCopy32(src, dst)],
-        [Const32(value), _] => [SetLocalConst32(I32LocalArg { value, local: dst })],
-        [load @ (I32LoadLocal(_) | I32LoadLocalCompact(_)), _]
-            if (let Ok(dst) = u8::try_from(dst) && let Some((_, arg)) = local_load32(data, load)?) =>
-            [I32LoadLocalSet(MemoryLocalArg { local2: dst, ..arg })],
+        [Const32(value), _] => [LocalSetConst32(I32LocalArg { value, local: dst })],
+        [I32LoadLocalMem0(arg), _] => [I32LoadLocalSetMem0(arg.offset, arg.local, dst)],
+        [I32LoadLocal(arg), _]
+            if (let Ok(dst) = u8::try_from(dst)) => [I32LoadLocalSet(MemoryLocalArg { local2: dst, ..arg })],
         [I32Load8SLocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load8SLocalSet(MemoryLocalArg { local2: dst, ..arg })],
+        [LocalGet32(address), I32Load8UMem0(offset), _] if (let Ok(offset) = u16::try_from(offset)) =>
+            [I32Load8ULocalSetMem0(offset, address, dst)],
+        [I32Load8ULocal(arg), _] if (let Some(offset) = compact_mem0_offset(data, data.operand64(arg.memory_arg_idx))) =>
+            [I32Load8ULocalSetMem0(offset, u16::from(arg.local1), dst)],
         [I32Load8ULocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load8ULocalSet(MemoryLocalArg { local2: dst, ..arg })],
         [I32Load16SLocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load16SLocalSet(MemoryLocalArg { local2: dst, ..arg })],
         [I32Load16ULocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load16ULocalSet(MemoryLocalArg { local2: dst, ..arg })],
     }
     local_set64(tail, data, dst: u16) {
+        [LocalGet32(address), I64LoadMem0(offset), _] if (let Ok(offset) = u16::try_from(offset)) =>
+            [I64LoadLocalSetMem0(offset, address, dst)],
+        [I64LoadLocal(arg), _] if (let Some(offset) = compact_mem0_offset(data, data.operand64(arg.memory_arg_idx))) =>
+            [I64LoadLocalSetMem0(offset, u16::from(arg.local1), dst)],
         [I64LoadLocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) =>
             [I64LoadLocalSet(MemoryLocalArg { local2: dst, ..arg })],
         [I64Mul, BinOpLocal64(BinOp::IAdd, acc), _] if (acc == dst) => [I64MulAddLocal(dst)],
@@ -330,38 +454,36 @@ families! {
             if (second != dst && let (Ok(first), Ok(target), Ok(second), Ok(dst)) =
                 (u8::try_from(first), u8::try_from(target), u8::try_from(second), u8::try_from(dst))) =>
             [LocalCopyPair64(first, target, second, dst)],
-        [BinOpLocalLocal64(op, left, right), _] => [BinOpLocalLocalSet64(PackedOp::new(op,
-            data.push64(Operand64::<(u16, u16, u16)>::new(left, right, dst))?))],
+        [expr, _] if (let Some((op, left, right)) = binop_local_local64(expr)
+            && let Some(arg) = binop_local_local_arg(op, left, right, dst)) =>
+            [BinOpLocalLocalSet64(arg)],
         [BinOpLocalConst64(packed), _] if (let arg = data.operand128(packed.index)
             && arg.a() == dst && matches!(packed.op, BinOp::IAdd | BinOp::ISub)) => [{
                 let value = if packed.op == BinOp::IAdd { arg.b() as i64 } else { (arg.b() as i64).wrapping_neg() };
-                I64AddLocalSetConst(PackedOp::new(dst, data.push64(Operand64::<i64>::new(value))?))
+                I64AddLocalConstSet(PackedOp::new(dst, data.push64(Operand64::<i64>::new(value))?))
             }],
         [BinOpLocalConst64(packed), _] => [{ let arg = data.operand128(packed.index);
             BinOpLocalConstSet64(PackedOp::new(packed.op, data.push128(Operand128::<(u16, u16, u64)>::new(arg.a(), dst, arg.b()))?)) }],
         [BinOpLocal64(op, local), _] => [BinOpLocalSet64(op, local, dst)],
-        [LocalGet64(src), I64AddConst(value), _] if (src == dst) => [I64AddLocalSetConst(PackedOp::new(dst, value))],
+        [LocalGet64(src), I64AddConst(value), _] if (src == dst) => [I64AddLocalConstSet(PackedOp::new(dst, value))],
         [LocalGet64(src), _] if (src == dst) => [],
         [LocalGet64(src), _] => [LocalCopy64(src, dst)],
-        [constant @ (Const64(_) | Const64Imm(_)), _] => [SetLocalConst64(PackedOp::new(dst, pool64(data, constant)?))],
+        [constant @ (Const64(_) | Const64Imm(_)), _] => [LocalSetConst64(PackedOp::new(dst, pool64(data, constant)?))],
     }
     local_set128(tail, data, dst: u16) {
         [LocalGet32(local), V128Load(memory), _]
             if (!memory.address64 && let Some(arg) = memory_locals(data, memory, local, dst)?) => [V128LoadLocalSet(arg)],
         [LocalGet128(src), _] if (src == dst) => [],
         [LocalGet128(src), _] => [LocalCopy128(src, dst)],
-        [constant @ (Const128(_) | Const128Imm(_)), _] => [SetLocalConst128(PackedOp::new(dst, pool128(data, constant)?))],
+        [constant @ (Const128(_) | Const128Imm(_)), _] => [LocalSetConst128(PackedOp::new(dst, pool128(data, constant)?))],
     }
     local_tee32(tail, data, dst: u16) {
         [I32AddConst(value), _] => [I32AddConstTee(I32LocalArg { value, local: dst })],
-        [I32AddLocalConst(arg), _] => [BinOpLocalConstTee32(PackedOp::new(BinOp::IAdd,
-            data.push64(Operand64::<(u16, u16, u32)>::new(arg.local, dst, arg.value as u32))?))],
-        [BinOpLocalConstCompact32(arg), _] => [BinOpLocalConstTee32(PackedOp::new(arg.op,
-            data.push64(Operand64::<(u16, u16, u32)>::new(u16::from(arg.local), dst, arg.value))?))],
-        [BinOpLocalLocal32(op, left, right), _] => [BinOpLocalLocalTee32(PackedOp::new(op,
-            data.push64(Operand64::<(u16, u16, u16)>::new(left, right, dst))?))],
-        [BinOpLocalConst32(packed), _] => [{ let arg = data.operand64(packed.index);
-            BinOpLocalConstTee32(PackedOp::new(packed.op, data.push64(Operand64::<(u16, u16, u32)>::new(arg.a(), dst, arg.b()))?)) }],
+        [expr, _] if (let Some((op, local, value)) = local_const32(data, expr)) =>
+            [binop_local_const_write32(data, op, local, dst, value, true)?],
+        [expr, _] if (let Some((op, left, right)) = binop_local_local32(expr)
+            && let Some(arg) = binop_local_local_arg(op, left, right, dst)) =>
+            [BinOpLocalLocalTee32(arg)],
         [BinOpLocal32(op, local), _] => [BinOpLocalTee32(op, local, dst)],
         [I32AddLocal(local), _] => [BinOpLocalTee32(BinOp::IAdd, local, dst)],
         [BinOpConst32(BinOp::ISub, value), _] => [I32AddConstTee(I32LocalArg { value: value.wrapping_neg(), local: dst })],
@@ -370,20 +492,29 @@ families! {
         [I32AndConst(value), _] => [I32AndConstTee(I32LocalArg { value, local: dst })],
         [LocalGet32(src), _] if (src == dst) => [LocalGet32(src)],
         [LocalGet32(src), _] => [LocalCopy32(src, dst), LocalGet32(dst)],
-        [load @ (I32LoadLocal(_) | I32LoadLocalCompact(_)), _]
-            if (let Ok(dst) = u8::try_from(dst) && let Some((_, arg)) = local_load32(data, load)?) =>
-            [I32LoadLocalTee(MemoryLocalArg { local2: dst, ..arg })],
+        [I32LoadLocalMem0(arg), _] => [I32LoadLocalTeeMem0(arg.offset, arg.local, dst)],
+        [I32LoadLocal(arg), _]
+            if (let Ok(dst) = u8::try_from(dst)) => [I32LoadLocalTee(MemoryLocalArg { local2: dst, ..arg })],
         [I32Load8SLocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load8SLocalTee(MemoryLocalArg { local2: dst, ..arg })],
+        [LocalGet32(address), I32Load8UMem0(offset), _] if (let Ok(offset) = u16::try_from(offset)) =>
+            [I32Load8ULocalTeeMem0(offset, address, dst)],
+        [I32Load8ULocal(arg), _] if (let Some(offset) = compact_mem0_offset(data, data.operand64(arg.memory_arg_idx))) =>
+            [I32Load8ULocalTeeMem0(offset, u16::from(arg.local1), dst)],
         [I32Load8ULocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load8ULocalTee(MemoryLocalArg { local2: dst, ..arg })],
         [I32Load16SLocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load16SLocalTee(MemoryLocalArg { local2: dst, ..arg })],
         [I32Load16ULocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) => [I32Load16ULocalTee(MemoryLocalArg { local2: dst, ..arg })],
     }
     local_tee64(tail, data, dst: u16) {
+        [LocalGet32(address), I64LoadMem0(offset), _] if (let Ok(offset) = u16::try_from(offset)) =>
+            [I64LoadLocalTeeMem0(offset, address, dst)],
+        [I64LoadLocal(arg), _] if (let Some(offset) = compact_mem0_offset(data, data.operand64(arg.memory_arg_idx))) =>
+            [I64LoadLocalTeeMem0(offset, u16::from(arg.local1), dst)],
         [I64LoadLocal(arg), _] if (let Ok(dst) = u8::try_from(dst)) =>
             [I64LoadLocalTee(MemoryLocalArg { local2: dst, ..arg })],
         [I64AddConst(index), _] => [I64AddConstTee(PackedOp::new(dst, index))],
-        [BinOpLocalLocal64(op, left, right), _] => [BinOpLocalLocalTee64(PackedOp::new(op,
-            data.push64(Operand64::<(u16, u16, u16)>::new(left, right, dst))?))],
+        [expr, _] if (let Some((op, left, right)) = binop_local_local64(expr)
+            && let Some(arg) = binop_local_local_arg(op, left, right, dst)) =>
+            [BinOpLocalLocalTee64(arg)],
         [BinOpLocalConst64(packed), _] => [{ let arg = data.operand128(packed.index);
             BinOpLocalConstTee64(PackedOp::new(packed.op, data.push128(Operand128::<(u16, u16, u64)>::new(arg.a(), dst, arg.b()))?)) }],
         [BinOpLocal64(op, local), _] => [BinOpLocalTee64(op, local, dst)],
@@ -421,40 +552,25 @@ families! {
             && let Some(set) = value.without_result()) => [set],
     }
     load(tail, data, instruction: impl FnOnce(MemoryLocalArg) -> Instruction,
-        add_instruction: impl FnOnce(MemoryLocalArg) -> Instruction, memory: MemoryArg) {
-        [LocalGet32(base), I32AddLocalShl(index, shift), I32Load(_) | F32Load(_)]
-            if (let (Ok(base), Ok(index)) = (u8::try_from(base), u8::try_from(index))
-                && let Some(offset) = inline_memory_offset(data, memory)) =>
+        add_instruction: impl FnOnce(MemoryLocalArg) -> Instruction, memory: Operand128<MemoryOperand>, lane: ValueLane) {
+        [LocalGet32(base), I32AddLocalShl(index, shift), I32LoadMem0(offset)]
+            if (let (Ok(base), Ok(index), Ok(offset)) =
+                (u8::try_from(base), u8::try_from(index), u16::try_from(offset))) =>
             [I32LoadLocalScaledMem0(offset, base, index, shift)],
-        [BinOpLocalLocal32(BinOp::IAdd, left, right), I32Load8U(_)]
-            if (let (Ok(left), Ok(right)) = (u8::try_from(left), u8::try_from(right))
-                && let Some(offset) = inline_memory_offset(data, memory)) =>
-            [I32Load8ULocalAddCompact(offset, left, right)],
-        [address @ (BinOpLocalLocal32(BinOp::IAdd, left, right) | BinOpLocalLocal64(BinOp::IAdd, left, right)), _]
-            if (matches!(address.effects(), InstructionEffects::Operands { output: Some(lane), .. }
-                    if lane == if memory.address64 { ValueLane::S64 } else { ValueLane::S32 })
-                && let Some(arg) = memory_locals(data, memory, left, right)?) =>
+        [I32AddLocalLocal(left, right), I32Load8UMem0(offset)]
+            if (let (Ok(left), Ok(right), Ok(offset)) =
+                (u8::try_from(left), u8::try_from(right), u16::try_from(offset))) =>
+            [I32Load8ULocalAddMem0(offset, left, right)],
+        [address @ (I32AddLocalLocal(left, right) | I64AddLocalLocal(left, right)), _]
+            if (matches!(address.effects(), InstructionEffects::Operands { output: Some(output), .. } if output == lane)
+                && let Some(arg) = memory_locals_from_operand(data, memory, lane == ValueLane::S64, left, right)?) =>
             [add_instruction(arg)],
-        [LocalGet32(local), I32Load(_) | F32Load(_)]
-            if (let Some(offset) = inline_memory_offset(data, memory)) =>
-            [I32LoadLocalCompact(MemoryLocalCompactArg { local, offset })],
+        [LocalGet32(local), I32LoadMem0(offset)]
+            if (let Ok(offset) = u16::try_from(offset)) =>
+            [I32LoadLocalMem0(MemoryLocalCompactArg { local, offset })],
         [LocalGet32(local) | LocalGet64(local), _]
-            if (let Some(arg) = memory_locals(data, memory, local, 0)?) => [instruction(arg)],
-        [load] if (let Some(offset) = inline_memory_offset(data, memory)) => [match load {
-            I32Load(_) | F32Load(_) => I32LoadMem0(offset),
-            I32Load8S(_) => I32Load8SMem0(offset),
-            I32Load8U(_) => I32Load8UMem0(offset),
-            I32Load16S(_) => I32Load16SMem0(offset),
-            I32Load16U(_) => I32Load16UMem0(offset),
-            I64Load(_) | F64Load(_) => I64LoadMem0(offset),
-            I64Load8S(_) => I64Load8SMem0(offset),
-            I64Load8U(_) => I64Load8UMem0(offset),
-            I64Load16S(_) => I64Load16SMem0(offset),
-            I64Load16U(_) => I64Load16UMem0(offset),
-            I64Load32S(_) => I64Load32SMem0(offset),
-            I64Load32U(_) => I64Load32UMem0(offset),
-            _ => load,
-        }],
+            if (let Some(arg) = memory_locals_from_operand(data, memory, lane == ValueLane::S64, local, 0)?) =>
+            [instruction(arg)],
     }
     store128(tail, data, memory: MemoryArg) {
         [LocalGet32(addr) | LocalGet64(addr), LocalGet128(value), _]
@@ -464,6 +580,19 @@ families! {
             [set, V128StoreLocalLocal(arg)],
     }
     conditional_rules(tail, data, on_zero: bool, target: u32) {
+        [I32AddLocalConstSet(arg), LocalGet32(local), _] if (arg.local == local) =>
+            [update_jump(data, target, arg.value, u32::from(local), BinOp::IAdd, on_zero, false)?],
+        [I64AddLocalConstSet(arg), LocalGet64(local), I64Eqz, _] if (arg.op == local) =>
+            [I64AddLocalConstSetJump(data.push_target128(Operand128::<LocalUpdateOperand64>::new(
+                target, data.operand64(arg.index).value(), local, !on_zero))?)],
+        [BinOpLocalConstTee64(packed), I64Eqz, _]
+            if (matches!(packed.op, BinOp::IAdd | BinOp::ISub)
+                && let arg = data.operand128(packed.index) && arg.a() == arg.b()) => [{
+                let value = arg.c() as i64;
+                let delta = if packed.op == BinOp::ISub { value.wrapping_neg() } else { value };
+                I64AddLocalConstSetJump(data.push_target128(Operand128::<LocalUpdateOperand64>::new(
+                    target, delta, arg.b(), !on_zero))?)
+            }],
         [BinOpLocal32(BinOp::IShrU, local), I32AndConst(1), _] => [{
             let arg = TargetLocalArg { target_ip: target, local };
             if on_zero { JumpIfBitClear32(arg) } else { JumpIfBitSet32(arg) }
@@ -486,30 +615,40 @@ families! {
         [BinOpConst64(packed), I64Eqz, _] if (packed.op == BinOp::IXor) =>
             [jump_cmp_acc_const64(data, target, data.operand64(packed.index).value(),
                 if on_zero { CmpOp::Ne } else { CmpOp::Eq })?],
-        [expr @ (I32AddLocalConst(_) | BinOpLocalConstCompact32(_) | BinOpLocalConst32(_)), Const32(right), raw_cmp, _]
+        [expr @ (I32AddLocalConst(_) | BinOpLocalConstInline32(_) | BinOpLocalConst32(_)), Const32(right), raw_cmp, _]
             if (let Some(cmp) = branch_cmp(raw_cmp, on_zero)
                 && let Some((op, local, value)) = local_const32(data, expr)) =>
             [BinOpLocalConstJumpCmpConst32(PackedOp::new((op, cmp), data.push_target128(
                 Operand128::<LocalExprCmpOperand>::new(target, local, value, right))?))],
-        [expr @ (I32AddLocalConst(_) | BinOpLocalConstCompact32(_) | BinOpLocalConst32(_)), _]
+        [expr @ (I32AddLocalConst(_) | BinOpLocalConstInline32(_) | BinOpLocalConst32(_)), _]
             if (let Some((op, local, value)) = local_const32(data, expr)) =>
             [BinOpLocalConstTestJump32(PackedOp::new(op, data.push_target128(
                 Operand128::<LocalUpdateOperand>::new(target, value as i32, local, on_zero))?))],
-        [BinOpLocalLocal32(op, left, right), _] =>
+        [expr, _] if (let Some((op, left, right)) = binop_local_local32(expr)) =>
             [BinOpLocalLocalTestJump32(PackedOp::new((op, on_zero), data.push_target64(
                 Operand64::<(u32, u16, u16)>::new(target, left, right))?))],
-        [LocalGet32(right), BinOpLocalConstTee32(packed), raw_cmp @ (I32Eq | I32Ne), _]
-            if (let arg = data.operand64(packed.index) && arg.a() == arg.b() && right != arg.b()
-                && let Some(value) = packed.op.inc_delta(arg.c() as i32) && let Some(op) = branch_cmp(raw_cmp, on_zero)) =>
-            [I32AddLocalSetConstJumpCmpLocal(PackedOp::new(op,
-                data.push_target128(Operand128::<LocalUpdateCmpOperand>::new(target, value, arg.b(), right))?))],
-        [BinOpLocalConstTee32(packed), _] if (let arg = data.operand64(packed.index) && arg.a() == arg.b()) =>
-            [update_jump(data, target, arg.c() as i32, u32::from(arg.b()), packed.op, on_zero, false)?],
-        [I32LoadLocalTee(arg), _] => [I32LoadLocalTeeJump(PackedOp::new(on_zero,
-            data.push_target128(Operand128::<MemoryLocalJumpOperand>::new(target, arg))?))],
+        [LocalGet32(right), tee @ (BinOpLocalConstTee32(_) | BinOpLocalConstTeeInline32(_)), raw_cmp @ (I32Eq | I32Ne), _]
+            if (let (binop, local, dst, value) = local_const_tee32(data, tee) && local == dst && right != dst
+                && let Some(value) = binop.inc_delta(value) && let Some(op) = branch_cmp(raw_cmp, on_zero)) =>
+            [I32AddLocalConstSetJumpCmpLocal(PackedOp::new(op,
+                data.push_target128(Operand128::<LocalUpdateCmpOperand>::new(target, value, dst, right))?))],
+        [tee @ (BinOpLocalConstTee32(_) | BinOpLocalConstTeeInline32(_)), _]
+            if (let (op, local, dst, value) = local_const_tee32(data, tee) && local == dst) =>
+            [update_jump(data, target, value, u32::from(dst), op, on_zero, false)?],
+        [I32LoadLocalTeeMem0(offset, address, dst), _]
+            if (let (Ok(address), Ok(dst)) = (u8::try_from(address), u8::try_from(dst))) =>
+            [I32LoadLocalTeeJumpMem0(PackedOp::new(on_zero,
+                data.push_target64(Operand64::<Mem0LoadLocalJumpOperand>::new(target, offset, address, dst))?))],
+        [I32LoadLocalTee(arg), _] => [
+            if let Some(offset) = compact_mem0_offset(data, data.operand64(arg.memory_arg_idx)) {
+                let index = data.push_target64(Operand64::<Mem0LoadLocalJumpOperand>::new(target, offset, arg.local1, arg.local2))?;
+                I32LoadLocalTeeJumpMem0(PackedOp::new(on_zero, index))
+            } else {
+                I32LoadLocalTeeJump(PackedOp::new(on_zero, data.push_target128(Operand128::<MemoryLocalJumpOperand>::new(target, arg))?))
+            }],
         [LocalGet32(right), LocalGet32(src), I32AddConst(value), LocalTee32(dst), raw_cmp @ (I32Eq | I32Ne), _]
             if (src == dst && right != dst && let Some(op) = branch_cmp(raw_cmp, on_zero)) =>
-            [I32AddLocalSetConstJumpCmpLocal(PackedOp::new(op,
+            [I32AddLocalConstSetJumpCmpLocal(PackedOp::new(op,
                 data.push_target128(Operand128::<LocalUpdateCmpOperand>::new(target, value, dst, right))?))],
         [LocalGet32(src), I32AddConst(value), LocalTee32(dst), _] if (src == dst) =>
             [update_jump(data, target, value, u32::from(dst), BinOp::IAdd, on_zero, false)?],
@@ -522,28 +661,44 @@ families! {
         [I32AddConstTee(arg), LocalGet32(cond), _] if (arg.local == cond) =>
             [I32AddStackConstTeeLocalJump(data.push_target128(Operand128::<LocalUpdateOperand>::new(
                 target, arg.value, arg.local, on_zero))?)],
-        [BinOpLocalConstTee32(packed), LocalGet32(right), raw_cmp, _]
-            if (let arg = data.operand64(packed.index) && arg.a() == arg.b()
+        [tee @ (BinOpLocalConstTee32(_) | BinOpLocalConstTeeInline32(_)), LocalGet32(right), raw_cmp, _]
+            if (let (op, local, dst, value) = local_const_tee32(data, tee) && local == dst
                 && let Some(cmp) = branch_cmp(raw_cmp, on_zero)) =>
-            [BinOpLocalConstSetJumpCmpLocal32(PackedOp::new((packed.op, cmp),
-                data.push_target128(Operand128::<LocalUpdateCmpOperand>::new(target, arg.c() as i32, arg.b(), right))?))],
+            [BinOpLocalConstSetJumpCmpLocal32(PackedOp::new((op, cmp),
+                data.push_target128(Operand128::<LocalUpdateCmpOperand>::new(target, value, dst, right))?))],
         [BinOpLocalConstTee64(packed), LocalGet64(right), raw_cmp, _]
             if (let arg = data.operand128(packed.index) && arg.a() == arg.b()
                 && let Some(cmp) = branch_cmp(raw_cmp, on_zero)) =>
-            [BinOpLocalConstSetJumpCmpLocal64(PackedOp::new((packed.op, cmp),
-                data.push_target128(Operand128::<LocalUpdateCmpOperand64>::new(target, arg.c() as i64, arg.b(), right))?))],
-        [BinOpLocalLocalTee32(packed), LocalGet32(right), raw_cmp, _]
-            if (let Some(cmp) = branch_cmp(raw_cmp, on_zero) && let arg = data.operand64(packed.index)) =>
-            [BinOpLocalLocalSetJumpCmpLocal32(PackedOp::new((packed.op, cmp),
-                data.push_target128(Operand128::<LocalBinOpCmpOperand>::new(target, arg.a(), arg.b(), arg.c(), right))?))],
-        [BinOpLocalLocalTee64(packed), LocalGet64(right), raw_cmp, _]
-            if (let Some(cmp) = branch_cmp(raw_cmp, on_zero) && let arg = data.operand64(packed.index)) =>
-            [BinOpLocalLocalSetJumpCmpLocal64(PackedOp::new((packed.op, cmp),
-                data.push_target128(Operand128::<LocalBinOpCmpOperand>::new(target, arg.a(), arg.b(), arg.c(), right))?))],
+            [{
+                let index = data.push_target128(Operand128::<LocalUpdateCmpOperand64>::new(target, arg.c() as i64, arg.b(), right))?;
+                if packed.op == BinOp::IAdd {
+                    I64AddLocalConstSetJumpCmpLocal(PackedOp::new(cmp, index))
+                } else {
+                    BinOpLocalConstSetJumpCmpLocal64(PackedOp::new((packed.op, cmp), index))
+                }
+            }],
+        [BinOpLocalLocalTee32(arg), LocalGet32(right), raw_cmp, _]
+            if (let Some(cmp) = branch_cmp(raw_cmp, on_zero)) =>
+            [BinOpLocalLocalSetJumpCmpLocal32(PackedOp::new((arg.op, cmp),
+                data.push_target128(Operand128::<LocalBinOpCmpOperand>::new(
+                    target, u16::from(arg.left), u16::from(arg.right), u16::from(arg.destination), right))?))],
+        [BinOpLocalLocalTee64(arg), LocalGet64(right), raw_cmp, _]
+            if (let Some(cmp) = branch_cmp(raw_cmp, on_zero)) =>
+            [{
+                let index = data.push_target128(Operand128::<LocalBinOpCmpOperand>::new(
+                    target, u16::from(arg.left), u16::from(arg.right), u16::from(arg.destination), right))?;
+                if arg.op == BinOp::IAdd {
+                    I64AddLocalLocalSetJumpCmpLocal(PackedOp::new(cmp, index))
+                } else {
+                    BinOpLocalLocalSetJumpCmpLocal64(PackedOp::new((arg.op, cmp), index))
+                }
+            }],
         [LocalGet64(local), I64Eqz, _] => [local_jump(target, local, !on_zero, true)],
         [I64Eqz, _] => [if on_zero { JumpIfNonZero64(target) } else { JumpIfZero64(target) }],
         [CmpLocalLocal32(op, left, right), _] => [jump_cmp_local_local(data, target, left, right, if on_zero { op.inverse() } else { op }, false)?],
         [CmpLocalLocal64(op, left, right), _] => [jump_cmp_local_local(data, target, left, right, if on_zero { op.inverse() } else { op }, true)?],
+        [I32LtULocalLocal(left, right), _] => [jump_cmp_local_local(data, target, left, right, if on_zero { CmpOp::GeU } else { CmpOp::LtU }, false)?],
+        [I64LtULocalLocal(left, right), _] => [jump_cmp_local_local(data, target, left, right, if on_zero { CmpOp::GeU } else { CmpOp::LtU }, true)?],
         [LocalGet32(local), _] => [local_jump(target, local, on_zero, false)],
         [LocalGet64(local), _] => [local_jump(target, local, on_zero, true)],
         [LocalGet32(local), Const32(value), raw_cmp, _] if (let Some(op) = branch_cmp(raw_cmp, on_zero)) => [jump_cmp_local_const32(data, target, local, value, op)?],
@@ -556,5 +711,14 @@ families! {
         [LocalGet64(local), raw_cmp, _] if (let Some(op) = branch_cmp(raw_cmp, on_zero)) => [jump_cmp_acc_local(data, target, local, op, true)?],
         [Const32(value), raw_cmp, _] if (let Some(op) = branch_cmp(raw_cmp, on_zero)) => [jump_cmp_acc_const32(data, target, value, op)?],
         [constant, raw_cmp, _] if (let Some(op) = branch_cmp(raw_cmp, on_zero) && let Some(value) = const64(data, constant)) => [jump_cmp_acc_const64(data, target, value, op)?],
+        // Keep only the right result in the accumulator. The right producer must not overwrite the saved left value.
+        [left, right, raw_cmp, _]
+            if (let Some(op) = branch_cmp(raw_cmp, on_zero)
+                && let InstructionEffects::Operands { inputs, .. } = raw_cmp.effects()
+                && let lane = if inputs.contains(ValueLane::S64) { ValueLane::S64 } else { ValueLane::S32 }
+                && let Some((set_left, left)) = local_result(data, left, lane)
+                && let Some((_, saved_right)) = local_result(data, right, lane)
+                && left != saved_right) =>
+            [set_left, right, jump_cmp_acc_local(data, target, left, swap_cmp(op), lane == ValueLane::S64)?],
     }
 }

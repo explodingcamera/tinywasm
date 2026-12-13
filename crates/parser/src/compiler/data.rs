@@ -1,3 +1,4 @@
+use super::metadata::LoweringContext;
 use crate::Result;
 use alloc::{
     collections::{BTreeMap, btree_map::Entry},
@@ -7,6 +8,7 @@ use tinywasm_types::*;
 
 /// Builds a function's operand pools, branch tables, and exception handlers.
 pub(super) struct FunctionDataBuilder {
+    pub(super) lowering: LoweringContext,
     pub(super) operands64: Vec<Operand64>,
     pub(super) operands128: Vec<Operand128>,
     pub(super) branch_table_targets: Vec<u32>,
@@ -17,8 +19,9 @@ pub(super) struct FunctionDataBuilder {
 
 impl FunctionDataBuilder {
     /// Creates empty operand pools with optional deduplication.
-    pub(super) fn new(deduplicate_operands: bool) -> Self {
+    pub(super) fn new(deduplicate_operands: bool, lowering: LoweringContext) -> Self {
         Self {
+            lowering,
             operands64: Vec::new(),
             operands128: Vec::new(),
             branch_table_targets: Vec::new(),
@@ -62,7 +65,6 @@ impl FunctionDataBuilder {
     pub(super) fn local_destination(&self, destination: LocalDestination) -> u16 {
         match destination {
             LocalDestination::Inline(local) => local,
-            LocalDestination::Third64(index) => self.operand64(index).c(),
             LocalDestination::Second64(index) => self.operand64(index).b(),
             LocalDestination::Second128(index) => self.operand128(index).b(),
             LocalDestination::Third128(index) => self.operand128(index).c(),

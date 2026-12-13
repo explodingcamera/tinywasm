@@ -1,4 +1,7 @@
-use super::{FunctionContext, data::FunctionDataBuilder, selection::rules, value_tracker::ValueTracker};
+use super::{
+    FunctionContext, data::FunctionDataBuilder, metadata::LoweringContext, selection::rules,
+    value_tracker::ValueTracker,
+};
 use crate::{ParseError, ParserOptions, Result};
 use alloc::vec::Vec;
 use tinywasm_types::{
@@ -13,6 +16,13 @@ const LOOKBEHIND: usize = 6;
 pub(crate) struct PendingTail {
     instructions: [Instruction; LOOKBEHIND + 1],
     len: usize,
+}
+
+/// How to rewrite the instruction before a self-contained value expression.
+pub(crate) enum ValuePrefixRewrite {
+    Remove,
+    Replace(Instruction),
+    MoveAfterValue,
 }
 
 impl PendingTail {
@@ -40,39 +50,72 @@ impl PendingTail {
         self.len = start + M;
     }
 
-    /// Moves an unchanged local or constant read after the right-hand expression.
-    pub(crate) fn move_read_to_rhs(&mut self, lane: ValueLane, data: &FunctionDataBuilder) -> bool {
+    // Finds a self-contained value immediately before the incoming instruction.
+    fn value_start(&self, lane: ValueLane) -> Option<usize> {
+        let end = self.len.checked_sub(1)?;
         let mut needed = [0u16; 3];
         needed[lane as usize] = 1;
-        let end = self.len - 1;
         for start in (0..end).rev() {
+            let instruction = self.instructions[start];
+            let inputs = instruction.input_counts()?;
+            let InstructionEffects::Operands { output, .. } = instruction.effects() else { return None };
+            if let Some(output) = output {
+                let count = &mut needed[output as usize];
+                *count = count.checked_sub(1)?;
+            }
+            for (count, inputs) in needed.iter_mut().zip([inputs.c32, inputs.c64, inputs.c128]) {
+                *count += inputs;
+            }
+            if needed == [0; 3] {
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    /// Rewrites the instruction before a value expression and returns data for its consumer.
+    pub(crate) fn rewrite_before_value<T>(
+        &mut self,
+        lane: ValueLane,
+        rewrite: impl FnOnce(Instruction, &[Instruction]) -> Option<(ValuePrefixRewrite, T)>,
+    ) -> Option<T> {
+        let before = self.value_start(lane)?.checked_sub(1)?;
+        let end = self.len - 1;
+        let values = &self.instructions[before + 1..end];
+        let (action, operand) = rewrite(self.instructions[before], values)?;
+        match action {
+            ValuePrefixRewrite::Remove => {
+                self.instructions.copy_within(before + 1..self.len, before);
+                self.len -= 1;
+            }
+            ValuePrefixRewrite::Replace(instruction) => self.instructions[before] = instruction,
+            ValuePrefixRewrite::MoveAfterValue => self.instructions[before..end].rotate_left(1),
+        }
+        Some(operand)
+    }
+
+    /// Moves an unchanged local or constant read after the right-hand expression.
+    pub(crate) fn move_read_to_rhs(&mut self, lane: ValueLane, data: &FunctionDataBuilder) -> bool {
+        let Some(rhs) = self.value_start(lane) else { return false };
+        let end = self.len - 1;
+        for start in (0..rhs).rev() {
             let instruction = self.instructions[start];
             let Some(inputs) = instruction.input_counts() else { return false };
             let InstructionEffects::Operands { output, .. } = instruction.effects() else { return false };
-            if needed == [0; 3] {
-                if inputs.is_empty()
-                    && output == Some(lane)
-                    && let InstructionValueEffect::Read(source) = instruction.value_effect()
+            if inputs.is_empty()
+                && output == Some(lane)
+                && let InstructionValueEffect::Read(source) = instruction.value_effect()
+            {
+                if let ValueSource::Local(local) = source
+                    && self.instructions[start + 1..end].iter().any(|&next| data.may_write_local(next, lane, local))
                 {
-                    if let ValueSource::Local(local) = source
-                        && self.instructions[start + 1..end].iter().any(|&next| data.may_write_local(next, lane, local))
-                    {
-                        return false;
-                    }
-                    self.instructions[start..end].rotate_left(1);
-                    return true;
-                }
-                if output.is_some() || !inputs.is_empty() {
                     return false;
                 }
-            } else {
-                if let Some(output) = output {
-                    let Some(count) = needed[output as usize].checked_sub(1) else { return false };
-                    needed[output as usize] = count;
-                }
-                for (count, inputs) in needed.iter_mut().zip([inputs.c32, inputs.c64, inputs.c128]) {
-                    *count += inputs;
-                }
+                self.instructions[start..end].rotate_left(1);
+                return true;
+            }
+            if output.is_some() || !inputs.is_empty() {
+                return false;
             }
         }
         false
@@ -135,6 +178,7 @@ impl<'a> Emitter<'a> {
         body_size: usize,
         context: FunctionContext,
         options: &ParserOptions,
+        lowering: LoweringContext,
         relocation: &'a mut RelocationScratch,
     ) -> Self {
         use Instruction::*;
@@ -147,7 +191,7 @@ impl<'a> Emitter<'a> {
         };
         Self {
             instructions: Vec::with_capacity(body_size.min(1024)),
-            data: FunctionDataBuilder::new(options.deduplicate_operands()),
+            data: FunctionDataBuilder::new(options.deduplicate_operands(), lowering),
             pending: PendingTail::new(),
             checkpoint_start: 0,
             checkpoint_interval: options.checkpoint_interval(),
@@ -254,7 +298,7 @@ impl<'a> Emitter<'a> {
             Instruction::ReturnCallSelf if inputs == [ValueLane::S32, ValueLane::S32] => {
                 if let Some([Instruction::LocalGet32(first), Instruction::LocalGet32(second)]) = self.pending.suffix() {
                     self.pending.replace::<2, 0>([]);
-                    Instruction::ReturnCallSelfLocalPair32(first, second)
+                    Instruction::ReturnCallSelfWithLocalPair32(first, second)
                 } else {
                     instruction
                 }
@@ -264,7 +308,7 @@ impl<'a> Emitter<'a> {
         self.commit(self.pending.len)?;
         self.checkpoint();
         match instruction {
-            Instruction::ReturnCallSelfLocalPair32(..) => {
+            Instruction::ReturnCallSelfWithLocalPair32(..) => {
                 // Any earlier operand values are discarded when the frame restarts.
                 self.values = ValueTracker::default();
             }

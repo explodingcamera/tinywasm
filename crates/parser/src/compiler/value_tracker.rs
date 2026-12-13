@@ -169,7 +169,9 @@ impl ValueTracker {
             return;
         }
 
-        self.consume(inputs, instructions);
+        if inputs != ValueLanes::EMPTY {
+            self.consume(inputs, instructions);
+        }
         if let Some(lane) = output {
             let lane = lane as usize;
             let state = &mut self.lanes[lane];

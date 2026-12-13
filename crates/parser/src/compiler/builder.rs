@@ -91,7 +91,7 @@ impl<'a> FunctionBuilder<'a> {
         Self {
             locals,
             metadata,
-            emitter: Emitter::new(body_size, context, options, relocation),
+            emitter: Emitter::new(body_size, context, options, metadata.lowering, relocation),
             control_stack: alloc::vec![ControlFrame {
                 kind: BlockKind::Function,
                 has_else: false,
@@ -113,7 +113,7 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn mark_memory(&mut self, memory: u32) {
-        self.uses_local_memory |= memory >= self.metadata.imported_memories;
+        self.uses_local_memory |= memory >= self.metadata.lowering.imported_memories;
     }
 
     fn memory_address_lane(&mut self, memory: u32) -> Result<ValueLane> {
@@ -122,13 +122,41 @@ impl<'a> FunctionBuilder<'a> {
         Ok(lane)
     }
 
-    fn memory_operand(&mut self, memarg: wasmparser::MemArg) -> Result<(ValueLane, Operand128Idx<MemoryOperand>)> {
+    #[inline]
+    fn memory_access(&mut self, memarg: wasmparser::MemArg) -> Result<(ValueLane, u32)> {
         let wasmparser::MemArgTarget::Memory(memory) = memarg.target else {
             return Err(crate::ParseError::UnsupportedOperator("multibyte array access"));
         };
-        let address = self.memory_address_lane(memory)?;
-        let operand = self.push128(Operand128::<MemoryOperand>::new(memarg.offset, memory))?;
+        Ok((self.memory_address_lane(memory)?, memory))
+    }
+
+    fn memory_operand(&mut self, memarg: wasmparser::MemArg) -> Result<(ValueLane, Operand128Idx<MemoryOperand>)> {
+        let (address, memory) = self.memory_access(memarg)?;
+        let address64 = address == ValueLane::S64;
+        let operand = self.push128(Operand128::<MemoryOperand>::new(memarg.offset, memory, address64))?;
         Ok((address, operand))
+    }
+
+    #[inline]
+    fn scalar_load_instruction(
+        &mut self,
+        memarg: wasmparser::MemArg,
+        generic: impl FnOnce(MemoryArg) -> Instruction,
+        mem0: impl FnOnce(u32) -> Instruction,
+    ) -> Result<(ValueLane, Operand128<MemoryOperand>, Instruction)> {
+        let (address, memory) = self.memory_access(memarg)?;
+        let address64 = address == ValueLane::S64;
+        let operand = Operand128::<MemoryOperand>::new(memarg.offset, memory, address64);
+        let instruction = if memory == 0
+            && self.metadata.lowering.mem0_is_unshared_wasm32
+            && self.emitter.optimizations_enabled()
+            && let Ok(offset) = u32::try_from(memarg.offset)
+        {
+            mem0(offset)
+        } else {
+            generic(MemoryArg { memory_arg_idx: self.push128(operand)?, address64 })
+        };
+        Ok((address, operand, instruction))
     }
 
     fn atomic_wait(&mut self, memarg: wasmparser::MemArg, width: u8, op: AtomicWaitOp) -> Result<()> {
@@ -363,20 +391,23 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             visit_i64_atomic_rmw_cmpxchg => 8, visit_i64_atomic_rmw8_cmpxchg_u => 1,
             visit_i64_atomic_rmw16_cmpxchg_u => 2, visit_i64_atomic_rmw32_cmpxchg_u => 4,
         }
-        memory [Addr] => [S32] {
-            visit_i32_load => I32Load [load(Instruction::I32LoadLocal, Instruction::I32LoadLocalAdd)],
-            visit_f32_load => F32Load [load(Instruction::I32LoadLocal, Instruction::I32LoadLocalAdd)],
-            visit_i32_load8_s => I32Load8S [load(Instruction::I32Load8SLocal, Instruction::I32Load8SLocalAdd)],
-            visit_i32_load8_u => I32Load8U [load(Instruction::I32Load8ULocal, Instruction::I32Load8ULocalAdd)],
-            visit_i32_load16_s => I32Load16S [load(Instruction::I32Load16SLocal, Instruction::I32Load16SLocalAdd)],
-            visit_i32_load16_u => I32Load16U [load(Instruction::I32Load16ULocal, Instruction::I32Load16ULocalAdd)],
+        scalar_load [Addr] => [S32] {
+            visit_i32_load => I32Load [I32LoadMem0(Instruction::I32LoadLocal, Instruction::I32LoadLocalAdd)],
+            visit_f32_load => F32Load [I32LoadMem0(Instruction::I32LoadLocal, Instruction::I32LoadLocalAdd)],
+            visit_i32_load8_s => I32Load8S [I32Load8SMem0(Instruction::I32Load8SLocal, Instruction::I32Load8SLocalAdd)],
+            visit_i32_load8_u => I32Load8U [I32Load8UMem0(Instruction::I32Load8ULocal, Instruction::I32Load8ULocalAdd)],
+            visit_i32_load16_s => I32Load16S [I32Load16SMem0(Instruction::I32Load16SLocal, Instruction::I32Load16SLocalAdd)],
+            visit_i32_load16_u => I32Load16U [I32Load16UMem0(Instruction::I32Load16ULocal, Instruction::I32Load16ULocalAdd)],
         }
-        memory [Addr] => [S64] {
-            visit_i64_load => I64Load [load(Instruction::I64LoadLocal, Instruction::I64LoadLocalAdd)],
-            visit_f64_load => F64Load [load(Instruction::I64LoadLocal, Instruction::I64LoadLocalAdd)], visit_i64_load8_s => I64Load8S,
-            visit_i64_load8_u => I64Load8U, visit_i64_load16_s => I64Load16S,
-            visit_i64_load16_u => I64Load16U, visit_i64_load32_s => I64Load32S,
-            visit_i64_load32_u => I64Load32U,
+        scalar_load [Addr] => [S64] {
+            visit_i64_load => I64Load [I64LoadMem0(Instruction::I64LoadLocal, Instruction::I64LoadLocalAdd)],
+            visit_f64_load => F64Load [I64LoadMem0(Instruction::I64LoadLocal, Instruction::I64LoadLocalAdd)],
+            visit_i64_load8_s => I64Load8S [I64Load8SMem0()],
+            visit_i64_load8_u => I64Load8U [I64Load8UMem0()],
+            visit_i64_load16_s => I64Load16S [I64Load16SMem0()],
+            visit_i64_load16_u => I64Load16U [I64Load16UMem0()],
+            visit_i64_load32_s => I64Load32S [I64Load32SMem0()],
+            visit_i64_load32_u => I64Load32U [I64Load32UMem0()],
         }
         memory [Addr, S32] => [] {
             visit_f32_store => F32Store [store32()], visit_i32_store8 => I32Store8 [store_local(Instruction::I32Store8LocalLocal, false)],
