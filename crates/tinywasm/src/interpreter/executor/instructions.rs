@@ -786,16 +786,22 @@ macro_rules! instruction_handlers {
             },
             BinOpLocal32(op, local) => *acc32 = op.exec(*acc32, Value32::local_get(&executor.value_stack, &executor.cf, *local)),
             BinOpLocal64(op, local) => *acc64 = op.exec(*acc64, Value64::local_get(&executor.value_stack, &executor.cf, *local)),
+            BinOpLocal128(op, local) => *acc128 = op.exec(*acc128, Value128::local_get(&executor.value_stack, &executor.cf, *local)),
             BinOpConst32(op, value) => *acc32 = op.exec(*acc32, *value as u32),
             BinOpConst64(packed) => *acc64 = packed.op.exec(*acc64, packed.index.resolve(&executor.func.data).value() as u64),
+            BinOpConst128(packed) => *acc128 = packed.op.exec(*acc128, Value128(packed.index.resolve(&executor.func.data).value())),
             BinOpLocalLocal32(op, left, right) => *acc32 = executor.exec_binop_local_local::<Value32>(*op, *left, *right),
             BinOpLocalLocal64(op, left, right) => *acc64 = executor.exec_binop_local_local::<Value64>(*op, *left, *right),
+            BinOpLocalLocal128(op, left, right) => *acc128 = executor.exec_binop_local_local::<Value128>(*op, *left, *right),
             BinOpLocalConst32(packed) => { let arg = executor.operand64(packed.index); *acc32 = executor.exec_binop_local_const::<Value32>(packed.op, arg.a(), arg.b()); },
             BinOpLocalConst64(packed) => { let arg = executor.operand128(packed.index); *acc64 = executor.exec_binop_local_const::<Value64>(packed.op, arg.a(), arg.b()); },
             BinOpLocalConstCompact32(arg) => {
                 let value = Value32::local_get(&executor.value_stack, &executor.cf, u16::from(arg.local));
                 *acc32 = arg.op.exec(value, arg.value);
             },
+            BinOpLocalConstCompact128(local, packed) => *acc128 = executor.exec_binop_local_const(
+                packed.op, u16::from(*local), Value128(packed.index.resolve(&executor.func.data).value()),
+            ),
             BinOpLocalConstRhs32(packed) => {
                 let arg = executor.operand64(packed.index);
                 let rhs = executor.exec_binop_local_const::<Value32>(packed.op.1, arg.a(), arg.b());

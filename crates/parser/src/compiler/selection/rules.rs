@@ -163,10 +163,16 @@ families! {
             [I64AddConst(data.push64(Operand64::<i64>::new(value.wrapping_neg()))?)],
         [constant @ (Const64(_) | Const64Imm(_)), _] => [BinOpConst64(PackedOp::new(op, pool64(data, constant)?))],
     }
-    vector_or(tail, data) {
+    binary128(tail, data, op: VectorBinOp) {
         [LocalTee128(saved), Const32(left), I64x2Shl, LocalGet128(local), Const32(right), I64x2ShrU, V128Or]
             if (saved == local && (left.wrapping_add(right) & 63) == 0) =>
             [LocalTee128(saved), I64x2RotlConst((left & 63) as u8)],
+        [LocalGet128(left), LocalGet128(right), _] => [BinOpLocalLocal128(op, left, right)],
+        [LocalGet128(local), constant @ (Const128(_) | Const128Imm(_)), _] if (let Ok(local) = u8::try_from(local)) =>
+            [BinOpLocalConstCompact128(local, PackedOp::new(op, pool128(data, constant)?))],
+        [LocalGet128(local), _] => [BinOpLocal128(op, local)],
+        [constant @ (Const128(_) | Const128Imm(_)), _] =>
+            [BinOpConst128(PackedOp::new(op, pool128(data, constant)?))],
     }
     compare(tail, data, op: CmpOp) {
         [Const32(left), Const32(right), _] =>

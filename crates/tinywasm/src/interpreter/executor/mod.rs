@@ -950,18 +950,12 @@ impl<'store> Executor<'store> {
     }
 
     #[inline(always)]
-    fn exec_binop_local_local<T: InternalValue>(&self, op: BinOp, left: u16, right: u16) -> T
-    where
-        BinOp: BinOpExt<T>,
-    {
+    fn exec_binop_local_local<T: InternalValue>(&self, op: impl BinOpExt<T>, left: u16, right: u16) -> T {
         op.exec(T::local_get(&self.value_stack, &self.cf, left), T::local_get(&self.value_stack, &self.cf, right))
     }
 
     #[inline(always)]
-    fn exec_binop_local_const<T: InternalValue>(&self, op: BinOp, local: u16, value: T) -> T
-    where
-        BinOp: BinOpExt<T>,
-    {
+    fn exec_binop_local_const<T: InternalValue>(&self, op: impl BinOpExt<T>, local: u16, value: T) -> T {
         op.exec(T::local_get(&self.value_stack, &self.cf, local), value)
     }
 

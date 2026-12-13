@@ -40,6 +40,11 @@
     local.get 2
     v128.xor
   )
+  (func (export "operand-order") (param v128 v128) (result v128 v128 v128)
+    local.get 0 local.get 1 v128.andnot
+    local.get 1 v128.const i64x2 1 5 i64x2.sub
+    local.get 0 v128.not v128.const i64x2 2 7 i64x2.sub
+  )
   (func (export "scalar-survivors") (param v128 v128) (result i32 i64 v128) (local v128)
     i32.const 19
     i64.const 23
@@ -77,6 +82,12 @@
     (v128.const i32x4 1 1 1 1))
   (v128.const i32x4 1 2 3 4)
   (v128.const i32x4 9 5 3 0)
+)
+(assert_return
+  (invoke "operand-order" (v128.const i64x2 15 10) (v128.const i64x2 3 6))
+  (v128.const i64x2 12 8)
+  (v128.const i64x2 2 1)
+  (v128.const i64x2 -18 -18)
 )
 (assert_return
   (invoke "scalar-survivors" (v128.const i32x4 1 2 3 4) (v128.const i32x4 5 6 7 8))

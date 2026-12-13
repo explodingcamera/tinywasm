@@ -2,7 +2,7 @@ use super::num;
 use super::stack::{CallFrame, ValueStack};
 use crate::store::Globals;
 use crate::{Error, Result, Store, WasmValue, interpreter::simd::Value128};
-use tinywasm_types::{BinOp, CmpOp, FloatCmpOp, GlobalAddr, LocalAddr, StorageType, WasmType};
+use tinywasm_types::{BinOp, CmpOp, FloatCmpOp, GlobalAddr, LocalAddr, StorageType, VectorBinOp, WasmType};
 
 pub(crate) type Value32 = u32;
 pub(crate) type Value64 = u64;
@@ -246,6 +246,41 @@ impl_internalvalue! {
 
 pub(crate) trait BinOpExt<T>: Copy {
     fn exec(self, lhs: T, rhs: T) -> T;
+}
+
+impl BinOpExt<Value128> for VectorBinOp {
+    #[inline(always)]
+    fn exec(self, lhs: Value128, rhs: Value128) -> Value128 {
+        match self {
+            Self::And => lhs.v128_and(rhs),
+            Self::AndNot => lhs.v128_andnot(rhs),
+            Self::Or => lhs.v128_or(rhs),
+            Self::Xor => lhs.v128_xor(rhs),
+            Self::I8x16Add => lhs.i8x16_add(rhs),
+            Self::I8x16Sub => lhs.i8x16_sub(rhs),
+            Self::I16x8Add => lhs.i16x8_add(rhs),
+            Self::I16x8Sub => lhs.i16x8_sub(rhs),
+            Self::I16x8Mul => lhs.i16x8_mul(rhs),
+            Self::I32x4Add => lhs.i32x4_add(rhs),
+            Self::I32x4Sub => lhs.i32x4_sub(rhs),
+            Self::I32x4Mul => lhs.i32x4_mul(rhs),
+            Self::I64x2Add => lhs.i64x2_add(rhs),
+            Self::I64x2Sub => lhs.i64x2_sub(rhs),
+            Self::I64x2Mul => lhs.i64x2_mul(rhs),
+            Self::F32x4Add => lhs.f32x4_add(rhs),
+            Self::F32x4Sub => lhs.f32x4_sub(rhs),
+            Self::F32x4Mul => lhs.f32x4_mul(rhs),
+            Self::F32x4Div => lhs.f32x4_div(rhs),
+            Self::F32x4Min => lhs.f32x4_min(rhs),
+            Self::F32x4Max => lhs.f32x4_max(rhs),
+            Self::F64x2Add => lhs.f64x2_add(rhs),
+            Self::F64x2Sub => lhs.f64x2_sub(rhs),
+            Self::F64x2Mul => lhs.f64x2_mul(rhs),
+            Self::F64x2Div => lhs.f64x2_div(rhs),
+            Self::F64x2Min => lhs.f64x2_min(rhs),
+            Self::F64x2Max => lhs.f64x2_max(rhs),
+        }
+    }
 }
 
 pub(crate) trait CmpOpExt<T>: Copy {

@@ -73,6 +73,40 @@ pub enum BinOp {
     FCopysign,
 }
 
+/// Vector binary operations with a direct right-hand operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "debug", derive(Debug))]
+#[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
+pub enum VectorBinOp {
+    And,
+    AndNot,
+    Or,
+    Xor,
+    I8x16Add,
+    I8x16Sub,
+    I16x8Add,
+    I16x8Sub,
+    I16x8Mul,
+    I32x4Add,
+    I32x4Sub,
+    I32x4Mul,
+    I64x2Add,
+    I64x2Sub,
+    I64x2Mul,
+    F32x4Add,
+    F32x4Sub,
+    F32x4Mul,
+    F32x4Div,
+    F32x4Min,
+    F32x4Max,
+    F64x2Add,
+    F64x2Sub,
+    F64x2Mul,
+    F64x2Div,
+    F64x2Min,
+    F64x2Max,
+}
+
 impl BinOp {
     /// Returns the update delta for `local OP immediate`, when it is a simple increment.
     #[inline]
