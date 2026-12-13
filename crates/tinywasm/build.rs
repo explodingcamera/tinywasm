@@ -50,16 +50,20 @@ fn main() {
 }
 
 fn configure_simd() {
-    println!("cargo::rustc-check-cfg=cfg(tw_simd_backend, values(\"generic\", \"wasm\", \"x86\"))");
+    println!("cargo::rustc-check-cfg=cfg(tw_simd_backend, values(\"generic\", \"wasm\", \"x86\", \"neon\"))");
 
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let x86_v3 = ["sse4.2", "avx", "avx2", "bmi1", "bmi2", "fma", "lzcnt", "movbe", "popcnt"]
         .iter()
         .all(|required| features.split(',').any(|enabled| enabled == *required));
+    let intrinsics = env::var_os("CARGO_FEATURE_SIMD_INTRINSICS").is_some();
+    let neon_le = features.split(',').any(|feature| feature == "neon")
+        && env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little");
     let simd = match arch.as_str() {
         "wasm32" | "wasm64" => "wasm",
-        "x86_64" if env::var_os("CARGO_FEATURE_SIMD_INTRINSICS").is_some() && x86_v3 => "x86",
+        "x86_64" if intrinsics && x86_v3 => "x86",
+        "aarch64" if intrinsics && neon_le => "neon",
         _ => "generic",
     };
     println!("cargo::rustc-cfg=tw_simd_backend={simd:?}");

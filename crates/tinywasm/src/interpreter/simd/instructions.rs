@@ -3,12 +3,35 @@ use super::macros::*;
 use crate::interpreter::num;
 use core::array;
 
+#[cfg(tw_simd_backend = "neon")]
+use core::arch::aarch64 as neon;
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as wasm;
 #[cfg(target_arch = "wasm64")]
 use core::arch::wasm64 as wasm;
 #[cfg(tw_simd_backend = "x86")]
 use core::arch::x86_64 as x86;
+
+#[cfg(any(tw_simd_backend = "x86", tw_simd_backend = "neon"))]
+macro_rules! native_binop {
+    ($op:path, $lhs:expr, $rhs:expr $(, $lanes:ty)?) => {{
+        let (lhs, rhs) = ($lhs.to_native(), $rhs.to_native());
+        // SAFETY: backend selection checks the CPU features. Wider NEON lane
+        // types are bitcasts of the same 16 bytes on little-endian AArch64.
+        #[expect(unsafe_code)]
+        unsafe {
+            $(
+                use core::mem::transmute;
+                use super::NativeVector;
+                let lhs = transmute::<NativeVector, $lanes>(lhs);
+                let rhs = transmute::<NativeVector, $lanes>(rhs);
+            )?
+            let result = $op(lhs, rhs);
+            $(let result = transmute::<$lanes, NativeVector>(result);)?
+            Self::from_native(result)
+        }
+    }};
+}
 
 impl Value128 {
     /// Rotates both 64-bit lanes left, masking the count to six bits.
@@ -61,7 +84,9 @@ impl Value128 {
     pub(crate) fn v128_and(self, rhs: Self) -> Self {
         simd_impl! {
             wasm => { Self::from_wasm_v128(wasm::v128_and(self.to_wasm_v128(), rhs.to_wasm_v128())) }
-            generic => { Self(array::from_fn(|i| self.0[i] & rhs.0[i])) }
+            x86 => { native_binop!(x86::_mm_and_si128, self, rhs) }
+            neon => { native_binop!(neon::vandq_u8, self, rhs) }
+            generic => { Self::from(i128::from(self) & i128::from(rhs)) }
         }
     }
 
@@ -69,7 +94,9 @@ impl Value128 {
     pub(crate) fn v128_andnot(self, rhs: Self) -> Self {
         simd_impl! {
             wasm => { Self::from_wasm_v128(wasm::v128_andnot(self.to_wasm_v128(), rhs.to_wasm_v128())) }
-            generic => { Self(array::from_fn(|i| self.0[i] & !rhs.0[i])) }
+            x86 => { native_binop!(x86::_mm_andnot_si128, rhs, self) }
+            neon => { native_binop!(neon::vbicq_u8, self, rhs) }
+            generic => { Self::from(i128::from(self) & !i128::from(rhs)) }
         }
     }
 
@@ -77,7 +104,9 @@ impl Value128 {
     pub(crate) fn v128_or(self, rhs: Self) -> Self {
         simd_impl! {
             wasm => { Self::from_wasm_v128(wasm::v128_or(self.to_wasm_v128(), rhs.to_wasm_v128())) }
-            generic => { Self(array::from_fn(|i| self.0[i] | rhs.0[i])) }
+            x86 => { native_binop!(x86::_mm_or_si128, self, rhs) }
+            neon => { native_binop!(neon::vorrq_u8, self, rhs) }
+            generic => { Self::from(i128::from(self) | i128::from(rhs)) }
         }
     }
 
@@ -85,7 +114,9 @@ impl Value128 {
     pub(crate) fn v128_xor(self, rhs: Self) -> Self {
         simd_impl! {
             wasm => { Self::from_wasm_v128(wasm::v128_xor(self.to_wasm_v128(), rhs.to_wasm_v128())) }
-            generic => { Self(array::from_fn(|i| self.0[i] ^ rhs.0[i])) }
+            x86 => { native_binop!(x86::_mm_xor_si128, self, rhs) }
+            neon => { native_binop!(neon::veorq_u8, self, rhs) }
+            generic => { Self::from(i128::from(self) ^ i128::from(rhs)) }
         }
     }
 
@@ -553,16 +584,16 @@ impl Value128 {
         "i64x2.shr_u" => i64x2_shr_u(self, shift: u32) => simd_shift!(self, shift, as_u64x2, from_u64x2, 63, shr);
 
         // Integer arithmetic
-        "i8x16.add" => i8x16_add(self, rhs: Self) => simd_binop!(self, rhs, i8x16_add, as_i8x16, from_i8x16, wrapping_add);
-        "i16x8.add" => i16x8_add(self, rhs: Self) => simd_binop!(self, rhs, i16x8_add, as_i16x8, from_i16x8, wrapping_add);
-        "i32x4.add" => i32x4_add(self, rhs: Self) => simd_binop!(self, rhs, i32x4_add, as_i32x4, from_i32x4, wrapping_add);
-        "i64x2.add" => i64x2_add(self, rhs: Self) => simd_binop!(self, rhs, i64x2_add, as_i64x2, from_i64x2, wrapping_add);
-        "i8x16.sub" => i8x16_sub(self, rhs: Self) => simd_binop!(self, rhs, i8x16_sub, as_i8x16, from_i8x16, wrapping_sub);
-        "i16x8.sub" => i16x8_sub(self, rhs: Self) => simd_binop!(self, rhs, i16x8_sub, as_i16x8, from_i16x8, wrapping_sub);
-        "i32x4.sub" => i32x4_sub(self, rhs: Self) => simd_binop!(self, rhs, i32x4_sub, as_i32x4, from_i32x4, wrapping_sub);
-        "i64x2.sub" => i64x2_sub(self, rhs: Self) => simd_binop!(self, rhs, i64x2_sub, as_i64x2, from_i64x2, wrapping_sub);
-        "i16x8.mul" => i16x8_mul(self, rhs: Self) => simd_binop!(self, rhs, i16x8_mul, as_i16x8, from_i16x8, wrapping_mul);
-        "i32x4.mul" => i32x4_mul(self, rhs: Self) => simd_binop!(self, rhs, i32x4_mul, as_i32x4, from_i32x4, wrapping_mul);
+        "i8x16.add" => i8x16_add(self, rhs: Self) => simd_binop!(self, rhs, i8x16_add, as_i8x16, from_i8x16, wrapping_add, _mm_add_epi8, vaddq_u8);
+        "i16x8.add" => i16x8_add(self, rhs: Self) => simd_binop!(self, rhs, i16x8_add, as_i16x8, from_i16x8, wrapping_add, _mm_add_epi16, vaddq_u16: uint16x8_t);
+        "i32x4.add" => i32x4_add(self, rhs: Self) => simd_binop!(self, rhs, i32x4_add, as_i32x4, from_i32x4, wrapping_add, _mm_add_epi32, vaddq_u32: uint32x4_t);
+        "i64x2.add" => i64x2_add(self, rhs: Self) => simd_binop!(self, rhs, i64x2_add, as_i64x2, from_i64x2, wrapping_add, _mm_add_epi64, vaddq_u64: uint64x2_t);
+        "i8x16.sub" => i8x16_sub(self, rhs: Self) => simd_binop!(self, rhs, i8x16_sub, as_i8x16, from_i8x16, wrapping_sub, _mm_sub_epi8, vsubq_u8);
+        "i16x8.sub" => i16x8_sub(self, rhs: Self) => simd_binop!(self, rhs, i16x8_sub, as_i16x8, from_i16x8, wrapping_sub, _mm_sub_epi16, vsubq_u16: uint16x8_t);
+        "i32x4.sub" => i32x4_sub(self, rhs: Self) => simd_binop!(self, rhs, i32x4_sub, as_i32x4, from_i32x4, wrapping_sub, _mm_sub_epi32, vsubq_u32: uint32x4_t);
+        "i64x2.sub" => i64x2_sub(self, rhs: Self) => simd_binop!(self, rhs, i64x2_sub, as_i64x2, from_i64x2, wrapping_sub, _mm_sub_epi64, vsubq_u64: uint64x2_t);
+        "i16x8.mul" => i16x8_mul(self, rhs: Self) => simd_binop!(self, rhs, i16x8_mul, as_i16x8, from_i16x8, wrapping_mul, _mm_mullo_epi16, vmulq_u16: uint16x8_t);
+        "i32x4.mul" => i32x4_mul(self, rhs: Self) => simd_binop!(self, rhs, i32x4_mul, as_i32x4, from_i32x4, wrapping_mul, _mm_mullo_epi32, vmulq_u32: uint32x4_t);
         "i64x2.mul" => i64x2_mul(self, rhs: Self) => simd_binop!(self, rhs, i64x2_mul, as_i64x2, from_i64x2, wrapping_mul);
         "i8x16.add_sat_s" => i8x16_add_sat_s(self, rhs: Self) => simd_binop!(self, rhs, i8x16_add_sat, as_i8x16, from_i8x16, saturating_add);
         "i16x8.add_sat_s" => i16x8_add_sat_s(self, rhs: Self) => simd_binop!(self, rhs, i16x8_add_sat, as_i16x8, from_i16x8, saturating_add);
