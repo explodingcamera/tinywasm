@@ -7,8 +7,8 @@ description = "Parser and lowering pipeline for TinyWasm"
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["wasm", "webassembly", "parser", "bytecode", "no-std"]
+categories = ["wasm", "parser-implementations", "compilers", "no-std"]
 
 [features]
 default = ["debug", "log", "parallel", "std", "validate"]

@@ -23,7 +23,7 @@ fn validate_magic(wasm: &[u8]) -> Result<usize, TwasmError> {
     Ok(TWASM_MAGIC.len())
 }
 
-/// An error reading a TinyWasm archive.
+/// An error reading or writing a TinyWasm archive.
 #[derive(PartialEq, Eq)]
 pub enum TwasmError {
     /// The input does not start with a TinyWasm archive header.
@@ -32,10 +32,10 @@ pub enum TwasmError {
     InvalidVersion,
     /// The archive header contains nonzero reserved bytes.
     InvalidPadding,
-    /// The archive payload could not be decoded.
+    /// The archive payload could not be decoded or encoded.
     ///
     /// The upstream error type is exempt from TinyWasm's semver guarantees.
-    InvalidArchive(postcard::DeserializerError<postcard::UnexpectedEnd, !>),
+    Codec(postcard::Error),
 }
 
 impl Display for TwasmError {
@@ -45,9 +45,9 @@ impl Display for TwasmError {
             Self::InvalidVersion => write!(f, "Invalid twasm: invalid version"),
             Self::InvalidPadding => write!(f, "Invalid twasm: invalid padding"),
             #[cfg(feature = "debug")]
-            Self::InvalidArchive(error) => write!(f, "Invalid twasm: {error}"),
+            Self::Codec(error) => write!(f, "Twasm archive codec error: {error}"),
             #[cfg(not(feature = "debug"))]
-            Self::InvalidArchive(_) => f.write_str("Invalid twasm: invalid archive"),
+            Self::Codec(_) => f.write_str("Twasm archive codec error"),
         }
     }
 }
@@ -55,7 +55,7 @@ impl Display for TwasmError {
 impl core::error::Error for TwasmError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::InvalidArchive(error) => Some(error),
+            Self::Codec(error) => Some(error),
             _ => None,
         }
     }
@@ -74,15 +74,12 @@ impl Module {
     /// Only load archives from a trusted source.
     pub fn try_from_twasm(wasm: &[u8]) -> Result<Self, TwasmError> {
         let len = validate_magic(wasm)?;
-        postcard::from_bytes(&wasm[len..]).map_err(TwasmError::InvalidArchive)
+        postcard::from_bytes(&wasm[len..]).map_err(TwasmError::Codec)
     }
 
     /// Serializes the [`Module`] into a vector of bytes.
-    ///
-    /// The upstream error type is exempt from TinyWasm's semver guarantees.
     pub fn serialize_twasm(&self) -> Result<Vec<u8>, TwasmError> {
-        Ok(postcard::serialize_with_flavor(self, Vec::from(TWASM_MAGIC))
-            .expect("currently can't fail but might in the future"))
+        postcard::to_extend(self, Vec::from(TWASM_MAGIC)).map_err(TwasmError::Codec)
     }
 }
 

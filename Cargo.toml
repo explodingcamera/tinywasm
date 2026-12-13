@@ -40,7 +40,7 @@ log = "0.4"
 owo-colors = { version = "4.4" }
 wasm-testsuite = { version = "0.7" }
 wasmparser = { version = "0.264", default-features = false }
-wast = "264"
+wast = "264.0"
 wat = "1.264"
 
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "rayon"] }

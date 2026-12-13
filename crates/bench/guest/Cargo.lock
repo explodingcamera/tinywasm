@@ -21,10 +21,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "autocfg"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bench-guest"
+version = "0.0.0"
+dependencies = [
+ "argon2",
+ "miniz_oxide",
+ "serde_json",
+ "tinywasm",
+]
 
 [[package]]
 name = "bitflags"
@@ -138,12 +154,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
-name = "libm"
-version = "0.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -202,6 +212,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -250,16 +261,16 @@ dependencies = [
 
 [[package]]
 name = "tinywasm"
-version = "0.11.0"
+version = "0.12.0-beta.1"
 dependencies = [
- "libm",
+ "autocfg",
  "tinywasm-parser",
  "tinywasm-types",
 ]
 
 [[package]]
 name = "tinywasm-parser"
-version = "0.11.0"
+version = "0.12.0-beta.1"
 dependencies = [
  "tinywasm-types",
  "wasmparser",
@@ -267,19 +278,9 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-types"
-version = "0.11.0"
+version = "0.12.0-beta.1"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "bench-guest"
-version = "0.0.0"
-dependencies = [
- "argon2",
- "miniz_oxide",
- "serde_json",
- "tinywasm",
 ]
 
 [[package]]
@@ -296,9 +297,9 @@ checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
 
 [[package]]
 name = "wasmparser"
-version = "0.259.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f7c12eac7bb587801590f6a67ff0bc84d0748513864b71108e4b311cc3df694"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags",
  "indexmap",

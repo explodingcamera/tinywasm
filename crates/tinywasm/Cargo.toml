@@ -82,7 +82,7 @@ name = "wast"
 
 [dependencies]
 log = { workspace = true, optional = true }
-portable-atomic = { version = "1.15.0", default-features = false, optional = true }
+portable-atomic = { version = "1.15", default-features = false, optional = true }
 tinywasm-parser = { workspace = true, optional = true }
 tinywasm-types = { workspace = true }
 
