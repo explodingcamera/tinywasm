@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "autocfg",
  "log",
@@ -804,14 +804,14 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-c-api"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "tinywasm",
 ]
 
 [[package]]
 name = "tinywasm-cli"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "bpaf",
  "env_logger",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-parser"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "log",
  "tinywasm-types",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-root"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "anyhow",
  "tinywasm",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-types"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "portable-atomic-util",
  "postcard",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-wasi"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

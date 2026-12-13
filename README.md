@@ -12,7 +12,7 @@ TinyWasm is a small, fast WebAssembly interpreter fully written in safe Rust.[^s
 
 ```toml
 [dependencies]
-tinywasm = "0.12.0-beta.1"
+tinywasm = "0.12.0-beta.2"
 ```
 
 For the best performance, use a nightly version of Rust so TinyWasm can dispatch instructions with explicit tail calls.
