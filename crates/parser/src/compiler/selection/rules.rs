@@ -2,9 +2,11 @@
 //! Scalar arithmetic uses ordinary accumulators and bounded BinOp operand forms.
 //! Local-only forms avoid transient accumulator loads and operand-stack slots.
 
-mod encoding;
-use crate::{Result, emitter::PendingTail, visit::FunctionDataBuilder};
-use encoding::*;
+use super::encoding::*;
+use crate::{
+    Result,
+    compiler::{data::FunctionDataBuilder, emitter::PendingTail},
+};
 use tinywasm_types::{Instruction, Instruction::*, *};
 
 /// Applies binary rules, then tries an earlier local or constant.

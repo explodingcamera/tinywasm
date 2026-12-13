@@ -1,19 +1,17 @@
-use crate::{
-    IndexKind, ParseLimitKind, ParserOptions, Result, TypeKind,
-    conversion::{FunctionLoweringContext, convert_heap_type, value_lane},
-    emitter::{Emitter, LabelId},
-    macros::visit::*,
+use super::{
+    FunctionCode, FunctionContext, convert_value_lane,
+    data::FunctionDataBuilder,
+    emitter::{Emitter, LabelId, PendingTail, RelocationScratch},
+    macros::*,
+    metadata::{ModuleMetadata, Signature},
 };
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, btree_map::Entry},
-    vec::Vec,
-};
+use crate::{IndexKind, ParseLimitKind, ParserOptions, Result, types::convert_heap_type};
+use alloc::vec::Vec;
 use tinywasm_types::*;
-use wasmparser::{FunctionBody, OperatorsReader, OperatorsReaderAllocations, VisitSimdOperator};
+use wasmparser::{OperatorsReader, VisitSimdOperator};
 
 #[cfg(feature = "validate")]
-use wasmparser::{FuncValidator, FuncValidatorAllocations, ValidatorResources, VisitOperator};
+use wasmparser::{FuncValidator, ValidatorResources, VisitOperator};
 
 #[derive(Debug, Clone, Copy)]
 enum BlockKind {
@@ -43,12 +41,6 @@ struct BranchDestination {
     shape: Option<(ValueCounts, ValueCounts)>,
 }
 
-/// Module-owned physical lane signature, borrowed by control frames.
-pub(crate) struct Signature {
-    pub params: Vec<ValueLane>,
-    results: Vec<ValueLane>,
-}
-
 #[derive(Clone, Copy)]
 enum BlockSignature<'a> {
     Empty,
@@ -73,138 +65,9 @@ impl BlockSignature<'_> {
     }
 }
 
-pub(crate) struct ModuleMetadata {
-    signatures: Vec<Option<Signature>>,
-    functions: Vec<u32>,
-    globals: Vec<ValueLane>,
-    memories: Vec<ValueLane>,
-    tables: Vec<ValueLane>,
-    tags: Vec<u32>,
-    aggregate_fields: Vec<AggregateFields>,
-    imported_memories: u32,
-}
-
-pub(crate) struct FunctionDataBuilder {
-    pub(crate) operands64: Vec<Operand64>,
-    pub(crate) operands128: Vec<Operand128>,
-    pub(crate) branch_table_targets: Vec<u32>,
-    pub(crate) exception_handlers: Vec<ExceptionHandler>,
-    deduplicate64: Option<BTreeMap<Operand64, u32>>,
-    deduplicate128: Option<BTreeMap<Operand128, u32>>,
-}
-
-impl FunctionDataBuilder {
-    /// Creates empty operand pools with optional deduplication.
-    pub(crate) fn new(deduplicate_operands: bool) -> Self {
-        Self {
-            operands64: Vec::new(),
-            operands128: Vec::new(),
-            branch_table_targets: Vec::new(),
-            exception_handlers: Vec::new(),
-            deduplicate64: deduplicate_operands.then(BTreeMap::new),
-            deduplicate128: deduplicate_operands.then(BTreeMap::new),
-        }
-    }
-
-    /// Allocates an immutable 64-bit operand, reusing it when deduplication is enabled.
-    pub(crate) fn push64<T>(&mut self, operand: Operand64<T>) -> Result<Operand64Idx<T>> {
-        push_operand(&mut self.operands64, self.deduplicate64.as_mut(), operand.cast()).map(Operand64Idx::new)
-    }
-
-    /// Allocates an immutable 128-bit operand, reusing it when deduplication is enabled.
-    pub(crate) fn push128<T>(&mut self, operand: Operand128<T>) -> Result<Operand128Idx<T>> {
-        push_operand(&mut self.operands128, self.deduplicate128.as_mut(), operand.cast()).map(Operand128Idx::new)
-    }
-
-    /// Allocates a private mutable target operand outside immutable deduplication.
-    pub(crate) fn push_target64<T>(&mut self, operand: Operand64<T>) -> Result<Operand64Idx<T>> {
-        push_operand(&mut self.operands64, None, operand.cast()).map(Operand64Idx::new)
-    }
-
-    /// Allocates a private mutable target operand outside immutable deduplication.
-    pub(crate) fn push_target128<T>(&mut self, operand: Operand128<T>) -> Result<Operand128Idx<T>> {
-        push_operand(&mut self.operands128, None, operand.cast()).map(Operand128Idx::new)
-    }
-
-    /// Reads a packed operand from the 64-bit pool.
-    pub(crate) fn operand64<T>(&self, index: Operand64Idx<T>) -> Operand64<T> {
-        self.operands64[index.index()].cast()
-    }
-
-    /// Reads a packed operand from the 128-bit pool.
-    pub(crate) fn operand128<T>(&self, index: Operand128Idx<T>) -> Operand128<T> {
-        self.operands128[index.index()].cast()
-    }
-
-    /// Resolves an instruction's declared inline or pooled destination local.
-    pub(crate) fn local_destination(&self, destination: LocalDestination) -> u16 {
-        match destination {
-            LocalDestination::Inline(local) => local,
-            LocalDestination::Third64(index) => self.operand64(index).c(),
-            LocalDestination::Second64(index) => self.operand64(index).b(),
-            LocalDestination::Second128(index) => self.operand128(index).b(),
-            LocalDestination::Third128(index) => self.operand128(index).c(),
-            LocalDestination::Third128Wide(index) => self.operand128(index).c(),
-        }
-    }
-
-    /// Checks whether an instruction might overwrite a local.
-    pub(crate) fn may_write_local(&self, instruction: Instruction, lane: ValueLane, local: u16) -> bool {
-        match instruction.value_effect() {
-            InstructionValueEffect::Unknown => true,
-            InstructionValueEffect::LocalStore(written_lane, written_local) => {
-                lane == written_lane && local == written_local
-            }
-            InstructionValueEffect::LocalWrite(written_lane, destination) => {
-                lane == written_lane && local == self.local_destination(destination)
-            }
-            InstructionValueEffect::LocalResult(destination) => {
-                matches!(instruction.effects(), InstructionEffects::Operands { output: Some(output), .. } if output == lane)
-                    && local == self.local_destination(destination)
-            }
-            _ => false,
-        }
-    }
-
-    /// Finalizes the operand pools, branch tables, and exception handlers.
-    pub(crate) fn finish(self) -> WasmFunctionData {
-        WasmFunctionData {
-            operands64: self.operands64.into_boxed_slice(),
-            operands128: self.operands128.into_boxed_slice(),
-            branch_table_targets: self.branch_table_targets.into_boxed_slice(),
-            exception_handlers: self.exception_handlers.into_boxed_slice(),
-        }
-    }
-}
-
-// Erase layout tags before allocation so typed callers share one body per pool width.
-#[inline(never)]
-fn push_operand<T: Copy + Ord>(
-    operands: &mut Vec<T>,
-    deduplicate: Option<&mut BTreeMap<T, u32>>,
-    operand: T,
-) -> Result<u32> {
-    let entry = match deduplicate.map(|map| map.entry(operand)) {
-        Some(Entry::Occupied(entry)) => return Ok(*entry.get()),
-        Some(Entry::Vacant(entry)) => Some(entry),
-        None => None,
-    };
-    let index = u32::try_from(operands.len()).map_err(|_| crate::ParseError::Other("operand pool is too large"))?;
-    operands.push(operand);
-    if let Some(entry) = entry {
-        entry.insert(index);
-    }
-    Ok(index)
-}
-
-enum AggregateFields {
-    Other,
-    Struct(Box<[ValueLane]>),
-    Array(ValueLane),
-}
-
-pub(crate) struct FunctionBuilder<'a> {
-    emitter: Emitter,
+/// Lowers Wasm operators while tracking control flow and operand lanes.
+pub(super) struct FunctionBuilder<'a> {
+    emitter: Emitter<'a>,
     control_stack: Vec<ControlFrame<'a>>,
     operand_stack: Vec<ValueLane>,
     lane_counts: ValueCounts,
@@ -215,19 +78,20 @@ pub(crate) struct FunctionBuilder<'a> {
 }
 
 impl<'a> FunctionBuilder<'a> {
-    /// Creates lowering state with a borrowed function signature.
-    pub(crate) fn new(
+    /// Starts a function with an empty operand stack.
+    pub(super) fn new(
         metadata: &'a ModuleMetadata,
         signature: &'a Signature,
         locals: Vec<(ValueLane, u16)>,
         body_size: usize,
-        context: FunctionLoweringContext,
+        context: FunctionContext,
         options: &ParserOptions,
+        relocation: &'a mut RelocationScratch,
     ) -> Self {
         Self {
             locals,
             metadata,
-            emitter: Emitter::new(body_size, context, options),
+            emitter: Emitter::new(body_size, context, options, relocation),
             control_stack: alloc::vec![ControlFrame {
                 kind: BlockKind::Function,
                 has_else: false,
@@ -301,166 +165,14 @@ impl<'a> FunctionBuilder<'a> {
 }
 
 #[cfg(feature = "validate")]
-struct ValidateThenVisit<'a, 'm> {
+struct ValidatingVisitor<'a, 'm> {
     validator: &'a mut FuncValidator<ValidatorResources>,
     builder: &'a mut FunctionBuilder<'m>,
     position: u64,
 }
 
-impl ModuleMetadata {
-    fn address_lane(arch: tinywasm_types::MemoryArch) -> ValueLane {
-        match arch {
-            tinywasm_types::MemoryArch::I32 => ValueLane::S32,
-            tinywasm_types::MemoryArch::I64 => ValueLane::S64,
-        }
-    }
-
-    /// Collects the types and operand lanes needed for function lowering.
-    pub(crate) fn new(
-        types: &TypeSection,
-        code_type_addrs: &[u32],
-        imports: &[Import],
-        globals: &[Global],
-        memories: &[MemoryType],
-        tables: &[TableDefinition],
-        tags: &[TagType],
-    ) -> Self {
-        let mut functions = Vec::with_capacity(imports.len() + code_type_addrs.len());
-        let mut global_sizes = Vec::with_capacity(imports.len() + globals.len());
-        let mut memory_sizes = Vec::with_capacity(imports.len() + memories.len());
-        let mut table_sizes = Vec::with_capacity(imports.len() + tables.len());
-        let mut tag_types = Vec::with_capacity(imports.len() + tags.len());
-        let imported_memories =
-            imports.iter().filter(|import| matches!(import.kind, ImportKind::Memory(_))).count() as u32;
-
-        for import in imports {
-            match &import.kind {
-                ImportKind::Function(ty) => functions.push(*ty),
-                ImportKind::Global(ty) => global_sizes.push(ValueLane::from(&ty.ty)),
-                ImportKind::Memory(ty) => memory_sizes.push(Self::address_lane(ty.arch())),
-                ImportKind::Table(ty) => table_sizes.push(Self::address_lane(ty.arch())),
-                ImportKind::Tag(ty) => tag_types.push(ty.type_idx),
-            }
-        }
-
-        functions.extend_from_slice(code_type_addrs);
-        global_sizes.extend(globals.iter().map(|global| ValueLane::from(&global.ty.ty)));
-        memory_sizes.extend(memories.iter().map(|ty| Self::address_lane(ty.arch())));
-        table_sizes.extend(tables.iter().map(|table| Self::address_lane(table.ty.arch())));
-        tag_types.extend(tags.iter().map(|tag| tag.type_idx));
-
-        let signatures = types
-            .types
-            .iter()
-            .map(|ty| {
-                ty.as_func().map(|ty| Signature {
-                    params: ty.params().iter().map(ValueLane::from).collect(),
-                    results: ty.results().iter().map(ValueLane::from).collect(),
-                })
-            })
-            .collect();
-        let aggregate_fields = types
-            .types
-            .iter()
-            .map(|ty| {
-                if let Some(ty) = ty.as_struct() {
-                    AggregateFields::Struct(ty.fields.iter().map(|field| Self::storage_size(field.storage)).collect())
-                } else if let Some(ty) = ty.as_array() {
-                    AggregateFields::Array(Self::storage_size(ty.field.storage))
-                } else {
-                    AggregateFields::Other
-                }
-            })
-            .collect();
-        Self {
-            signatures,
-            functions,
-            globals: global_sizes,
-            memories: memory_sizes,
-            tables: table_sizes,
-            tags: tag_types,
-            aggregate_fields,
-            imported_memories,
-        }
-    }
-
-    /// Looks up a function signature by type index.
-    pub(crate) fn signature(&self, idx: u32) -> Result<&Signature> {
-        self.signatures
-            .get(idx as usize)
-            .and_then(Option::as_ref)
-            .ok_or(crate::ParseError::InvalidTypeReference { expected: TypeKind::Function, index: idx })
-    }
-
-    fn function_signature(&self, idx: u32) -> Result<&Signature> {
-        let ty = *self
-            .functions
-            .get(idx as usize)
-            .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::Function, index: idx })?;
-        self.signature(ty)
-    }
-
-    fn tag_signature(&self, idx: u32) -> Result<&Signature> {
-        let ty = *self
-            .tags
-            .get(idx as usize)
-            .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::Tag, index: idx })?;
-        self.signature(ty)
-    }
-
-    fn global_value_lane(&self, idx: u32) -> Result<ValueLane> {
-        Self::indexed_lane(&self.globals, IndexKind::Global, idx)
-    }
-
-    fn memory_address_lane(&self, idx: u32) -> Result<ValueLane> {
-        Self::indexed_lane(&self.memories, IndexKind::Memory, idx)
-    }
-
-    fn table_index_lane(&self, idx: u32) -> Result<ValueLane> {
-        Self::indexed_lane(&self.tables, IndexKind::Table, idx)
-    }
-
-    fn indexed_lane(sizes: &[ValueLane], entity: IndexKind, idx: u32) -> Result<ValueLane> {
-        sizes.get(idx as usize).copied().ok_or(crate::ParseError::IndexOutOfBounds { kind: entity, index: idx })
-    }
-
-    fn storage_size(storage: StorageType) -> ValueLane {
-        match storage {
-            StorageType::I8 | StorageType::I16 => ValueLane::S32,
-            StorageType::Value(ref ty) => ValueLane::from(ty),
-        }
-    }
-
-    fn struct_fields(&self, idx: u32) -> Result<&[ValueLane]> {
-        self.aggregate_fields
-            .get(idx as usize)
-            .and_then(|fields| match fields {
-                AggregateFields::Struct(fields) => Some(fields.as_ref()),
-                AggregateFields::Other | AggregateFields::Array(_) => None,
-            })
-            .ok_or(crate::ParseError::InvalidTypeReference { expected: TypeKind::Struct, index: idx })
-    }
-
-    fn struct_field(&self, type_index: u32, field_index: u32) -> Result<ValueLane> {
-        self.struct_fields(type_index)?
-            .get(field_index as usize)
-            .copied()
-            .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::StructField, index: field_index })
-    }
-
-    fn array_element_lane(&self, idx: u32) -> Result<ValueLane> {
-        self.aggregate_fields
-            .get(idx as usize)
-            .and_then(|fields| match fields {
-                AggregateFields::Array(field) => Some(*field),
-                AggregateFields::Other | AggregateFields::Struct(_) => None,
-            })
-            .ok_or(crate::ParseError::InvalidTypeReference { expected: TypeKind::Array, index: idx })
-    }
-}
-
 #[cfg(feature = "validate")]
-impl<'a> VisitOperator<'a> for ValidateThenVisit<'_, '_> {
+impl<'a> VisitOperator<'a> for ValidatingVisitor<'_, '_> {
     type Output = Result<()>;
 
     #[cfg(not(rust_analyzer))] // rust analyzer gets confused and throws a bunch of errors when this macro is expanded
@@ -475,29 +187,18 @@ impl<'a> VisitOperator<'a> for ValidateThenVisit<'_, '_> {
 }
 
 #[cfg(feature = "validate")]
-impl VisitSimdOperator<'_> for ValidateThenVisit<'_, '_> {
+impl VisitSimdOperator<'_> for ValidatingVisitor<'_, '_> {
     #[cfg(not(rust_analyzer))] // rust analyzer gets confused and throws a bunch of errors when this macro is expanded
     wasmparser::for_each_visit_simd_operator!(validate_then_visit_simd);
 }
 
-/// Lowers a function body without running the Wasm validator.
-pub(crate) fn process_operators(
-    body: FunctionBody<'_>,
-    locals: Vec<(ValueLane, u16)>,
-    metadata: &ModuleMetadata,
-    context: FunctionLoweringContext,
-    allocs: OperatorsReaderAllocations,
-    options: &ParserOptions,
-) -> Result<(Vec<Instruction>, FunctionDataBuilder, bool, ValueCounts, OperatorsReaderAllocations)> {
-    let body_size = body.as_bytes().len();
-    let reader = body.get_binary_reader_for_operators()?;
-    let mut reader = OperatorsReader::new_with_allocs(reader, allocs);
-    let signature = metadata.signature(context.ty_idx)?;
-    let mut builder = FunctionBuilder::new(metadata, signature, locals, body_size, context, options);
-
-    while !reader.eof() {
-        let res =
-            if options.limits.max_br_table_targets.is_some() || options.limits.max_array_new_fixed_elements.is_some() {
+impl FunctionBuilder<'_> {
+    /// Lowers a function body without running the Wasm validator.
+    pub(super) fn lower_operators(&mut self, reader: &mut OperatorsReader<'_>, options: &ParserOptions) -> Result<()> {
+        while !reader.eof() {
+            let res = if options.limits.max_br_table_targets.is_some()
+                || options.limits.max_array_new_fixed_elements.is_some()
+            {
                 let op = reader.read()?;
                 match &op {
                     wasmparser::Operator::BrTable { targets } => {
@@ -508,51 +209,33 @@ pub(crate) fn process_operators(
                     }
                     _ => {}
                 }
-                wasmparser::VisitOperator::visit_operator(&mut builder, &op)
+                wasmparser::VisitOperator::visit_operator(self, &op)
             } else {
-                reader.visit_operator(&mut builder)?
+                reader.visit_operator(self)?
             };
 
-        if let Err(e) = res {
-            core::hint::cold_path();
-            return Err(e);
+            if let Err(e) = res {
+                core::hint::cold_path();
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
-    reader.finish()?;
-    let (instructions, data) = builder.emitter.finish()?;
-    Ok((instructions, data, builder.uses_local_memory, builder.max_lane_counts, reader.into_allocations()))
-}
-
-/// Validates and lowers a function body in one pass.
-#[cfg(feature = "validate")]
-pub(crate) fn process_operators_and_validate(
-    mut validator: FuncValidator<ValidatorResources>,
-    body: FunctionBody<'_>,
-    locals: Vec<(ValueLane, u16)>,
-    metadata: &ModuleMetadata,
-    context: FunctionLoweringContext,
-    allocs: OperatorsReaderAllocations,
-    options: &ParserOptions,
-) -> Result<(
-    Vec<Instruction>,
-    FunctionDataBuilder,
-    bool,
-    ValueCounts,
-    FuncValidatorAllocations,
-    OperatorsReaderAllocations,
-)> {
-    let body_size = body.as_bytes().len();
-    let reader = body.get_binary_reader_for_operators()?;
-    let mut reader = OperatorsReader::new_with_allocs(reader, allocs);
-    let signature = metadata.signature(context.ty_idx)?;
-    let mut builder = FunctionBuilder::new(metadata, signature, locals, body_size, context, options);
-
-    while !reader.eof() {
-        let position = reader.original_position();
-        let mut visitor = ValidateThenVisit { validator: &mut validator, builder: &mut builder, position };
-        let res =
-            if options.limits.max_br_table_targets.is_some() || options.limits.max_array_new_fixed_elements.is_some() {
+    /// Validates and lowers a function body in one pass.
+    #[cfg(feature = "validate")]
+    pub(super) fn validate_and_lower_operators(
+        &mut self,
+        reader: &mut OperatorsReader<'_>,
+        validator: &mut FuncValidator<ValidatorResources>,
+        options: &ParserOptions,
+    ) -> Result<()> {
+        while !reader.eof() {
+            let position = reader.original_position();
+            let mut visitor = ValidatingVisitor { validator, builder: self, position };
+            let res = if options.limits.max_br_table_targets.is_some()
+                || options.limits.max_array_new_fixed_elements.is_some()
+            {
                 let op = reader.read()?;
                 match &op {
                     wasmparser::Operator::BrTable { targets } => {
@@ -568,22 +251,25 @@ pub(crate) fn process_operators_and_validate(
                 reader.visit_operator(&mut visitor)?
             };
 
-        if let Err(e) = res {
-            core::hint::cold_path();
-            return Err(e);
+            if let Err(e) = res {
+                core::hint::cold_path();
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
-    reader.finish()?;
-    let (instructions, data) = builder.emitter.finish()?;
-    Ok((
-        instructions,
-        data,
-        builder.uses_local_memory,
-        builder.max_lane_counts,
-        validator.into_allocations(),
-        reader.into_allocations(),
-    ))
+    /// Patches branch targets and returns the compiled function.
+    pub(super) fn finish(self, locals: ValueCounts) -> Result<FunctionCode> {
+        let (instructions, data) = self.emitter.finish()?;
+        Ok(FunctionCode {
+            instructions,
+            data: data.finish(),
+            locals,
+            max_stack: self.max_lane_counts,
+            uses_local_memory: self.uses_local_memory,
+        })
+    }
 }
 
 impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
@@ -1017,9 +703,8 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
             };
             let target_idx = self.get_ctx_idx(depth)?;
             let target_base = self.control_stack[target_idx].base;
-            // The runtime truncates to the target base, then injects the exception payload and
-            // optional reference before executing this landing pad. These pushes do not pass
-            // through the ordinary logical operand stack, but still need function-entry capacity.
+            // The runtime resets the stack and pushes catch values before entering the landing pad.
+            // Include those values in the stack space reserved for this function.
             let mut landing_counts = target_base;
             if let Some(tag) = tag {
                 for &lane in &self.metadata.tag_signature(tag)?.params {
@@ -1302,7 +987,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_typed_select_multi(&mut self, tys: Vec<wasmparser::ValType>) -> Result<()> {
-        let sizes: Vec<_> = tys.into_iter().map(value_lane).collect();
+        let sizes: Vec<_> = tys.into_iter().map(convert_value_lane).collect();
         let counts = Self::value_counts(&sizes);
         self.emit(
             &[sizes.as_slice(), sizes.as_slice(), &[ValueLane::S32]].concat(),
@@ -1312,7 +997,7 @@ impl<'a> wasmparser::VisitOperator<'a> for FunctionBuilder<'_> {
     }
 
     fn visit_typed_select(&mut self, ty: wasmparser::ValType) -> Result<()> {
-        let size = value_lane(ty);
+        let size = convert_value_lane(ty);
         let instruction = size.select(Instruction::Select32, Instruction::Select64, Instruction::Select128);
         self.emit(&[size, size, ValueLane::S32], &[size], instruction)
     }
@@ -1550,7 +1235,7 @@ impl<'a> FunctionBuilder<'a> {
             .ok_or(crate::ParseError::IndexOutOfBounds { kind: IndexKind::Local, index: idx })
     }
 
-    /// Increments and returns a physical lane count, rejecting counts too large to encode.
+    /// Increments the lane count and checks that it fits in the bytecode.
     fn increment_lane(counts: &mut ValueCounts, lane: ValueLane) -> Result<u16> {
         let count = match lane {
             ValueLane::S32 => &mut counts.c32,
@@ -1561,8 +1246,7 @@ impl<'a> FunctionBuilder<'a> {
         Ok(*count)
     }
 
-    /// Pushes logical operands while maintaining the lane counts used by `DropKeep` and their
-    /// maximum, which the runtime reserves when it enters the function.
+    /// Pushes operands and updates the lane counts and peak stack size.
     fn push_sizes(&mut self, sizes: &[ValueLane]) -> Result<()> {
         for &size in sizes {
             let count = Self::increment_lane(&mut self.lane_counts, size)?;
@@ -1576,7 +1260,7 @@ impl<'a> FunctionBuilder<'a> {
         Ok(())
     }
 
-    /// Pops logical operands in reverse order, allowing polymorphic values at an unreachable frame base.
+    /// Pops operands in reverse order. Unreachable code can pop from an empty frame.
     fn pop_sizes(&mut self, sizes: &[ValueLane]) -> Result<()> {
         let (frame_height, unreachable) =
             self.control_stack.last().map_or((0, true), |frame| (frame.height, frame.unreachable));
@@ -1597,7 +1281,7 @@ impl<'a> FunctionBuilder<'a> {
         Ok(())
     }
 
-    /// Applies a declared logical stack effect in WebAssembly operand order.
+    /// Pops the inputs and pushes the outputs in Wasm stack order.
     fn apply_effect(&mut self, inputs: &[ValueLane], outputs: &[ValueLane]) -> Result<()> {
         self.pop_sizes(inputs)?;
         self.push_sizes(outputs)
@@ -1644,26 +1328,26 @@ impl<'a> FunctionBuilder<'a> {
         self.emitter.emit_call(instruction, inputs, selector, outputs)
     }
 
-    /// Applies stack effects and seals a helper's materialized-stack boundary.
+    /// Updates the stack and prevents later instructions from fusing with this one.
     fn emit_boundary(&mut self, inputs: &[ValueLane], outputs: &[ValueLane], instruction: Instruction) -> Result<()> {
         self.apply_effect(inputs, outputs)?;
         self.emitter.emit_boundary(instruction)
     }
 
-    /// Applies logical stack effects before invoking a statically selected rule family.
+    /// Updates the stack before applying the selection rules.
     #[inline]
     fn emit_with(
         &mut self,
         inputs: &[ValueLane],
         outputs: &[ValueLane],
         instruction: Instruction,
-        rules: impl FnOnce(&mut crate::emitter::PendingTail, &mut FunctionDataBuilder) -> Result<()>,
+        rules: impl FnOnce(&mut PendingTail, &mut FunctionDataBuilder) -> Result<()>,
     ) -> Result<()> {
         self.apply_effect(inputs, outputs)?;
         self.emitter.emit_with(instruction, rules)
     }
 
-    /// Restores both logical operand order and lane counts to a control-frame base.
+    /// Restores the operand stack and lane counts to the frame's base.
     fn reset_stack(&mut self, height: usize, base: ValueCounts) {
         self.operand_stack.truncate(height);
         self.lane_counts = base;
@@ -1682,7 +1366,7 @@ impl<'a> FunctionBuilder<'a> {
     fn block_signature(&self, ty: wasmparser::BlockType) -> Result<BlockSignature<'a>> {
         Ok(match ty {
             wasmparser::BlockType::Empty => BlockSignature::Empty,
-            wasmparser::BlockType::Type(ty) => BlockSignature::Result(value_lane(ty)),
+            wasmparser::BlockType::Type(ty) => BlockSignature::Result(convert_value_lane(ty)),
             wasmparser::BlockType::FuncType(idx) => BlockSignature::Function(self.metadata.signature(idx)?),
         })
     }

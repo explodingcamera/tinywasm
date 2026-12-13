@@ -1,13 +1,11 @@
-//! Parse-time tracking of value locations and known copies during streaming emission.
-
-use crate::visit::FunctionDataBuilder;
+use super::data::FunctionDataBuilder;
 use alloc::vec::Vec;
 use tinywasm_types::{
     Instruction, Instruction::*, InstructionEffects, InstructionValueEffect, ValueCounts, ValueLane, ValueLanes,
     ValueSource,
 };
 
-/// Tracks live ownership separately from reusable copies of cached values.
+/// Tracks which cached values are still needed and where to reload them.
 #[derive(Default)]
 pub(crate) struct ValueTracker {
     lanes: [LaneState; 3],
@@ -16,7 +14,7 @@ pub(crate) struct ValueTracker {
 #[derive(Clone, Copy, Default)]
 struct LaneState {
     live: bool,
-    // A local read or constant that reproduces the physical cached value.
+    // A local or constant with the same value as the accumulator.
     source: Option<ValueSource>,
 }
 
@@ -46,7 +44,7 @@ impl ValueTracker {
         self.lanes[lane] = LaneState::default();
     }
 
-    /// Materializes live values before a join, checkpoint, or helper boundary.
+    /// Spills live values to the stack and clears the cached state.
     pub(crate) fn spill_all(&mut self, instructions: &mut Vec<Instruction>) {
         self.spill(0, instructions);
         self.spill(1, instructions);
@@ -64,7 +62,7 @@ impl ValueTracker {
         }
     }
 
-    /// Supplies scalar argument tops and preserves unrelated caller values.
+    /// Loads scalar arguments and spills other live values before a call.
     pub(crate) fn prepare_call(&mut self, inputs: ValueLanes, instructions: &mut Vec<Instruction>) {
         let mut scalar_inputs = ValueLanes::EMPTY;
         for lane in [ValueLane::S32, ValueLane::S64] {
@@ -83,7 +81,7 @@ impl ValueTracker {
             .map(|lane| LaneState { live: lane != ValueLane::S128 && outputs.contains(&lane), source: None });
     }
 
-    /// Supplies each scalar result lane's top value without materializing it.
+    /// Returns scalar results from the accumulators and vector results from the stack.
     pub(crate) fn emit_return(
         &mut self,
         instruction: Instruction,
@@ -98,7 +96,7 @@ impl ValueTracker {
             inputs = inputs.with(ValueLane::S64);
         }
         self.consume(inputs, instructions);
-        // Vector call results retain their existing materialized-stack convention.
+        // Vector results go on the stack.
         self.spill(2, instructions);
         self.lanes = [LaneState::default(); 3];
         instructions.push(instruction);
@@ -117,7 +115,7 @@ impl ValueTracker {
             InstructionEffects::Operands { inputs, output } => (inputs, output),
             InstructionEffects::Branch { inputs } => {
                 self.consume(inputs, instructions);
-                // Consume the condition, then materialize surviving join values.
+                // Spill any values still needed after the branch.
                 self.spill_all(instructions);
                 instructions.push(instruction);
                 return;
@@ -142,7 +140,7 @@ impl ValueTracker {
             }
         };
 
-        // A write can invalidate a cached copy without changing the cached bits.
+        // Writing a local can make it differ from the value still in the accumulator.
         if let InstructionValueEffect::LocalWrite(lane, destination) = value_effect {
             let local = data.local_destination(destination);
             if self.lanes[lane as usize].source == Some(ValueSource::Local(local)) {
@@ -199,8 +197,7 @@ impl ValueTracker {
             }
             *state = LaneState { live: true, source };
         } else if value_effect == InstructionValueEffect::Unknown {
-            // Other no-result instructions can write locals through pooled operands.
-            // Forget aliases until their local-write effects are explicitly modeled.
+            // These instructions may write locals. If we don't know which ones, forget the saved copies.
             for lane in &mut self.lanes {
                 lane.source = None;
             }

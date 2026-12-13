@@ -2,41 +2,41 @@ use crate::ParseLimitKind;
 use core::fmt::{Debug, Display};
 use wasmparser::Encoding;
 
-/// A WebAssembly section kind.
+/// A WebAssembly section kind
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionKind {
-    /// Custom metadata.
+    /// Named data ignored by validation
     Custom,
-    /// Type definitions.
+    /// Function and aggregate type definitions
     Type,
-    /// Imports.
+    /// Names and types of required imports
     Import,
-    /// Function type declarations.
+    /// Type indices for the functions defined in the module
     Function,
-    /// Tables.
+    /// Table definitions and initializers
     Table,
-    /// Memories.
+    /// Linear memory definitions
     Memory,
-    /// Globals.
+    /// Global definitions and initial values
     Global,
-    /// Exports.
+    /// Names and indices of exported items
     Export,
-    /// The start function.
+    /// Index of the function called at instantiation
     Start,
-    /// Element segments.
+    /// Segment data for tables
     Element,
-    /// Function bodies.
+    /// Bodies for the functions declared in the function section
     Code,
-    /// Data segments.
+    /// Segment bytes for linear memory
     Data,
-    /// The data segment count.
+    /// Number of segments in the data section
     DataCount,
-    /// Exception tags.
+    /// Type indices for exception tags
     Tag,
-    /// The end of the module.
+    /// End of the module
     End,
-    /// An unrecognized section.
+    /// Unrecognized section ID
     Unknown(u8),
 }
 
@@ -63,27 +63,27 @@ impl Display for SectionKind {
     }
 }
 
-/// The kind of index rejected by the parser.
+/// The kind of index rejected by the parser
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
-    /// A function index.
+    /// Function index
     Function,
-    /// A global index.
+    /// Global index
     Global,
-    /// A memory index.
+    /// Memory index
     Memory,
-    /// A table index.
+    /// Table index
     Table,
-    /// A tag index.
+    /// Tag index
     Tag,
-    /// A local index.
+    /// Local index
     Local,
-    /// A struct field index.
+    /// Struct field index
     StructField,
-    /// A branch label depth.
+    /// Branch label depth
     Label,
-    /// A type index within a recursive group.
+    /// Type index within a recursive group
     RecursiveGroupType,
 }
 
@@ -103,15 +103,15 @@ impl Display for IndexKind {
     }
 }
 
-/// The required kind of a referenced type.
+/// The required kind of a referenced type
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
-    /// A function type.
+    /// Function type
     Function,
-    /// A struct type.
+    /// Struct type
     Struct,
-    /// An array type.
+    /// Array type
     Array,
 }
 

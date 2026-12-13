@@ -1,28 +1,23 @@
-use crate::log::debug;
+use super::{Validator, sections};
 #[cfg(parallel_parser)]
-use crate::validation::{FuncToValidate, ValidatorResources};
-use crate::validation::{FuncValidatorAllocations, Validator};
-use crate::{ParseError, ParseLimitKind, ParserOptions, Result, SectionKind, TypeKind, conversion::*};
+use crate::compiler::{FunctionValidation, parallel};
+use crate::{
+    ParseError, ParseLimitKind, ParserOptions, Result, SectionKind, TypeKind,
+    compiler::{FunctionCode, FunctionCompiler, FunctionContext, ModuleMetadata},
+    log::debug,
+    types::{convert_heap_type, convert_rec_group},
+};
 use alloc::{boxed::Box, vec::Vec};
 use core::marker::PhantomData;
 use core::ops::Range;
 use tinywasm_types::*;
-use wasmparser::{OperatorsReaderAllocations, Payload};
+use wasmparser::Payload;
 
-/// Final bytecode and metadata produced by streaming function lowering.
-pub(crate) struct FunctionCode {
-    pub instructions: Vec<Instruction>,
-    pub data: WasmFunctionData,
-    pub locals: ValueCounts,
-    pub max_stack: ValueCounts,
-    pub uses_local_memory: bool,
-}
-
+/// Assembles a module from parsed payloads and compiled function bodies.
 #[derive(Default)]
-pub(crate) struct ModuleReader<'a> {
-    func_validator_allocations: Option<FuncValidatorAllocations>,
-    operators_reader_allocations: Option<OperatorsReaderAllocations>,
-    translation_metadata: Option<crate::visit::ModuleMetadata>,
+pub(crate) struct ModuleBuilder<'a> {
+    compiler: FunctionCompiler,
+    compiler_metadata: Option<ModuleMetadata>,
 
     marker: PhantomData<&'a [u8]>,
 
@@ -31,7 +26,7 @@ pub(crate) struct ModuleReader<'a> {
     pub(crate) code_type_addrs: Box<[u32]>,
     code_results: Box<[ValueCounts]>,
     pub(crate) exports: Shared<[Export]>,
-    pub(crate) code: Vec<FunctionCode>,
+    code: Vec<FunctionCode>,
     pub(crate) globals: Box<[Global]>,
     pub(crate) tables: Box<[TableDefinition]>,
     pub(crate) memory_types: Box<[MemoryType]>,
@@ -44,13 +39,13 @@ pub(crate) struct ModuleReader<'a> {
     global_types: Vec<WasmType>,
 
     #[cfg(parallel_parser)]
-    pending_functions: Option<Vec<crate::parallel::PendingFunction<'a>>>,
+    pending_functions: Option<Vec<parallel::PendingFunction<'a>>>,
 }
 
-impl<'a> ModuleReader<'a> {
-    fn translation_metadata(&mut self) -> &crate::visit::ModuleMetadata {
-        if self.translation_metadata.is_none() {
-            self.translation_metadata = Some(crate::visit::ModuleMetadata::new(
+impl<'a> ModuleBuilder<'a> {
+    fn prepare_compiler_metadata(&mut self) {
+        if self.compiler_metadata.is_none() {
+            self.compiler_metadata = Some(ModuleMetadata::new(
                 &self.types,
                 &self.code_type_addrs,
                 &self.imports,
@@ -60,10 +55,10 @@ impl<'a> ModuleReader<'a> {
                 &self.tags,
             ));
         }
-        self.translation_metadata.as_ref().unwrap()
     }
 
-    pub(crate) fn process_payload(
+    /// Validates and adds a module payload outside the code section.
+    pub(crate) fn add_payload(
         &mut self,
         payload: Payload<'_>,
         validator: Option<&mut Validator>,
@@ -123,7 +118,7 @@ impl<'a> ModuleReader<'a> {
                 if let Some(validator) = validator.as_mut() {
                     validator.global_section(&reader)?;
                 }
-                self.globals = convert_module_globals(reader, &mut self.global_types)?;
+                self.globals = sections::convert_globals(reader, &mut self.global_types)?;
             }
             Payload::TableSection(reader) => {
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
@@ -147,7 +142,7 @@ impl<'a> ModuleReader<'a> {
                     let init = match table.init {
                         wasmparser::TableInit::RefNull => None,
                         wasmparser::TableInit::Expr(expr) => {
-                            Some(process_const_operators(expr.get_operators_reader(), &self.global_types)?)
+                            Some(sections::lower_const_expr(expr, &self.global_types)?)
                         }
                     };
                     tables.push(TableDefinition { ty, init });
@@ -160,8 +155,10 @@ impl<'a> ModuleReader<'a> {
                 if let Some(validator) = validator.as_mut() {
                     validator.memory_section(&reader)?;
                 }
-                self.memory_types =
-                    reader.into_iter().map(|memory| Ok(convert_module_memory(memory?))).collect::<Result<_>>()?;
+                self.memory_types = reader
+                    .into_iter()
+                    .map(|memory| Ok(sections::convert_memory_type(memory?)))
+                    .collect::<Result<_>>()?;
             }
             Payload::TagSection(reader) => {
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
@@ -171,7 +168,7 @@ impl<'a> ModuleReader<'a> {
                 }
                 let mut tags = Vec::with_capacity(reader.count() as usize);
                 for tag in reader {
-                    let tag = convert_tag_type(tag?);
+                    let tag = sections::convert_tag_type(tag?);
                     let ty = self.types.get(tag.type_idx).and_then(SubType::as_func).ok_or(
                         ParseError::InvalidTypeReference { expected: TypeKind::Function, index: tag.type_idx },
                     )?;
@@ -191,7 +188,7 @@ impl<'a> ModuleReader<'a> {
                 }
                 self.elements = reader
                     .into_iter()
-                    .map(|element| convert_module_element(element?, &self.global_types))
+                    .map(|element| sections::convert_element(element?, &self.global_types))
                     .collect::<Result<_>>()?;
             }
             Payload::DataSection(reader) => {
@@ -202,7 +199,7 @@ impl<'a> ModuleReader<'a> {
                 }
                 self.data = reader
                     .into_iter()
-                    .map(|data| convert_module_data(data?, &self.global_types))
+                    .map(|data| sections::convert_data(data?, &self.global_types))
                     .collect::<Result<_>>()?;
             }
             Payload::DataCountSection { count, range } => {
@@ -239,10 +236,7 @@ impl<'a> ModuleReader<'a> {
             Payload::ImportSection(reader) => {
                 options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
                 if options.limits.max_section_items.is_some() {
-                    // Compact import groups can expand well beyond the outer
-                    // section count. Count them before validation materializes
-                    // the individual imports. This scan is opt-in and does not
-                    // inspect function bodies or affect opcode lowering.
+                    // Count expanded imports before the validator allocates them.
                     let mut expanded = 0usize;
                     for group in reader.clone() {
                         let group = group?;
@@ -263,7 +257,7 @@ impl<'a> ModuleReader<'a> {
                 }
                 let mut imports = Vec::with_capacity(reader.count() as usize);
                 for import in reader.into_imports() {
-                    let import = convert_module_import(import?)?;
+                    let import = sections::convert_import(import?)?;
                     match import.kind {
                         ImportKind::Function(type_idx) => {
                             if self.types.get(type_idx).and_then(SubType::as_func).is_none() {
@@ -295,7 +289,8 @@ impl<'a> ModuleReader<'a> {
                 if let Some(validator) = validator.as_mut() {
                     validator.export_section(&reader)?;
                 }
-                self.exports = reader.into_iter().map(|e| convert_module_export(e?)).collect::<Result<_>>()?;
+                self.exports =
+                    reader.into_iter().map(|export| sections::convert_export(export?)).collect::<Result<_>>()?;
             }
             Payload::End(offset) => {
                 debug!("Reached end of module");
@@ -334,7 +329,6 @@ impl<'a> ModuleReader<'a> {
     ) -> Result<bool> {
         debug!("Found code section ({count} functions)");
         options.limits.check(ParseLimitKind::SectionItems, count as usize)?;
-        self.code.reserve(count as usize);
         #[cfg(feature = "validate")]
         if let Some(validator) = validator {
             validator.code_section_start(&range)?;
@@ -343,23 +337,20 @@ impl<'a> ModuleReader<'a> {
         let _ = (range, validator);
 
         #[cfg(parallel_parser)]
-        {
-            let defer = crate::parallel::should_use_parallel(options, count as usize, size as usize);
-            if defer {
-                debug!("Queuing {count} functions from {size} byte code section");
-                self.pending_functions = Some(Vec::with_capacity(count as usize));
-            }
-            Ok(defer)
+        if parallel::should_use_parallel(options, count as usize, size as usize) {
+            debug!("Queuing {count} functions from {size} byte code section");
+            self.pending_functions = Some(Vec::with_capacity(count as usize));
+            return Ok(true);
         }
 
         #[cfg(not(parallel_parser))]
-        {
-            let _ = (size, options);
-            Ok(false)
-        }
+        let _ = size;
+        self.code.reserve(count as usize);
+        Ok(false)
     }
 
-    pub(crate) fn process_inline_code_section_entry(
+    /// Compiles a function immediately and adds it to the module.
+    pub(crate) fn compile_function(
         &mut self,
         function: wasmparser::FunctionBody<'_>,
         validator: Option<&mut Validator>,
@@ -367,24 +358,18 @@ impl<'a> ModuleReader<'a> {
     ) -> Result<()> {
         debug!("Found code section entry");
 
-        let func_validator_allocs = self.func_validator_allocations.take();
-        let operators_reader_allocs = self.operators_reader_allocations.take().unwrap_or_default();
-
         #[cfg(feature = "validate")]
-        let func_validator = validator
-            .map(|validator| validator.code_section_entry(&function))
-            .transpose()?
-            .map(|func| func.into_validator(func_validator_allocs.unwrap_or_default()));
+        let validation = validator.map(|validator| validator.code_section_entry(&function)).transpose()?;
         #[cfg(not(feature = "validate"))]
-        let func_validator = {
-            let _ = (validator, func_validator_allocs);
+        let validation = {
+            let _ = validator;
             None
         };
 
         let ordinal = self.code.len();
         let ty_idx =
             *self.code_type_addrs.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
-        let context = FunctionLoweringContext {
+        let context = FunctionContext {
             ty_idx,
             self_func_addr: self
                 .imported_func_count
@@ -394,19 +379,15 @@ impl<'a> ModuleReader<'a> {
             imported_func_count: self.imported_func_count as u32,
             function_results: self.code_results[ordinal],
         };
-        let metadata = self.translation_metadata();
-
-        let (code, func_validator_allocs, operators_reader_allocs) =
-            convert_module_code(function, func_validator, operators_reader_allocs, metadata, context, options)?;
-
+        self.prepare_compiler_metadata();
+        let metadata = self.compiler_metadata.as_ref().unwrap();
+        let code = self.compiler.compile(function, validation, metadata, context, options)?;
         self.code.push(code);
-
-        self.func_validator_allocations = func_validator_allocs;
-        self.operators_reader_allocations = Some(operators_reader_allocs);
         Ok(())
     }
 
-    pub(crate) fn process_borrowed_code_section_entry(
+    /// Queues a borrowed function for parallel compilation or compiles it immediately.
+    pub(crate) fn add_borrowed_function(
         &mut self,
         function: wasmparser::FunctionBody<'a>,
         validator: Option<&mut Validator>,
@@ -420,10 +401,10 @@ impl<'a> ModuleReader<'a> {
             let func_to_validate = validator.map(|validator| validator.code_section_entry(&function)).transpose()?;
             #[cfg(not(feature = "validate"))]
             let func_to_validate = None;
-            return self.queue_function(crate::parallel::FunctionBodyInput::Borrowed(function), func_to_validate);
+            return self.queue_function(parallel::FunctionBodyInput::Borrowed(function), func_to_validate);
         }
 
-        self.process_inline_code_section_entry(function, validator, options)
+        self.compile_function(function, validator, options)
     }
 
     #[cfg(parallel_parser)]
@@ -452,7 +433,7 @@ impl<'a> ModuleReader<'a> {
             #[cfg(not(feature = "validate"))]
             let func_to_validate = None;
             self.queue_function(
-                crate::parallel::FunctionBodyInput::Owned(crate::parallel::OwnedFunctionBody {
+                parallel::FunctionBodyInput::Owned(parallel::OwnedFunctionBody {
                     section_bytes: section_bytes.clone(),
                     body_range: body_start..body_end,
                     body_offset: body_range.start,
@@ -471,38 +452,41 @@ impl<'a> ModuleReader<'a> {
     #[cfg(parallel_parser)]
     fn queue_function(
         &mut self,
-        body: crate::parallel::FunctionBodyInput<'a>,
-        func_to_validate: Option<FuncToValidate<ValidatorResources>>,
+        body: parallel::FunctionBodyInput<'a>,
+        func_to_validate: Option<FunctionValidation>,
     ) -> Result<()> {
         let ordinal = self.code.len() + self.pending_functions.as_ref().map_or(0, Vec::len);
         let results =
             *self.code_results.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
         let ty_idx =
             *self.code_type_addrs.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
-        let job = crate::parallel::PendingFunction { ordinal, results, func_to_validate, ty_idx, body };
+        let job = parallel::PendingFunction { ordinal, results, func_to_validate, ty_idx, body };
         self.pending_functions.as_mut().ok_or(ParseError::Other("function queued without pending storage"))?.push(job);
         Ok(())
     }
 
     #[cfg(parallel_parser)]
-    pub(crate) fn process_pending_functions(&mut self, options: &ParserOptions) -> Result<()> {
+    /// Compiles deferred function bodies before the module is returned.
+    pub(crate) fn compile_pending_functions(&mut self, options: &ParserOptions) -> Result<()> {
         let Some(pending) = self.pending_functions.take().filter(|pending| !pending.is_empty()) else {
             return Ok(());
         };
 
         let imported_func_count = self.imported_func_count;
-        let metadata = self.translation_metadata();
-        let code = crate::parallel::process_pending(pending, metadata, options, imported_func_count)?;
-        self.code.extend(code);
+        self.prepare_compiler_metadata();
+        let metadata = self.compiler_metadata.as_ref().unwrap();
+        debug_assert!(self.code.is_empty());
+        self.code = parallel::compile_pending(pending, metadata, options, imported_func_count)?;
         Ok(())
     }
 
     #[cfg(not(parallel_parser))]
-    pub(crate) fn process_pending_functions(&mut self, _options: &ParserOptions) -> Result<()> {
+    pub(crate) fn compile_pending_functions(&mut self, _options: &ParserOptions) -> Result<()> {
         Ok(())
     }
 
-    pub(crate) fn into_module(self) -> Result<Module> {
+    /// Assembles the final module once all function bodies have been compiled.
+    pub(crate) fn finish(self) -> Result<Module> {
         if !self.end_reached {
             return Err(ParseError::EndNotReached);
         }
@@ -540,21 +524,21 @@ impl<'a> ModuleReader<'a> {
             .into_iter()
             .zip(self.code_type_addrs)
             .zip(self.code_results)
-            .map(|((code, ty_idx), results)| -> Result<_> {
+            .map(|((code, ty_idx), results)| {
                 let ty =
                     self.types.get(ty_idx).and_then(SubType::as_func).expect("function type was checked while parsing");
                 let params = ValueCounts::from_iter(ty.params());
 
-                Ok(Shared::new(WasmFunction {
+                Shared::new(WasmFunction {
                     instructions: code.instructions.into_boxed_slice(),
                     data: code.data,
                     locals: code.locals,
                     params,
                     results,
                     max_stack: code.max_stack,
-                }))
+                })
             })
-            .collect::<Result<_>>()?;
+            .collect();
 
         Ok(ModuleInner {
             funcs,

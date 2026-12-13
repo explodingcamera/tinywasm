@@ -1,5 +1,5 @@
 //! Operand decoding and encoding, without access to the instruction tail.
-use crate::{Result, visit::FunctionDataBuilder};
+use crate::{Result, compiler::data::FunctionDataBuilder};
 use tinywasm_types::{Instruction, Instruction::*, *};
 
 /// Returns the offset if it fits the inline field and the access uses wasm32 memory zero.

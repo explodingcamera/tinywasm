@@ -1,6 +1,5 @@
-pub(crate) mod visit {
-    // Both visitors implement SIMD, so avoid the default visitor's dynamic SIMD fallback.
-    macro_rules! visit_all_operators {
+// Both visitors implement SIMD, so avoid the default visitor's dynamic SIMD fallback.
+macro_rules! visit_all_operators {
         ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
             fn visit_operator(&mut self, operator: &wasmparser::Operator<'a>) -> Self::Output {
                 match operator {
@@ -11,24 +10,23 @@ pub(crate) mod visit {
         };
     }
 
-    // Rule families are chosen at the call site, not by matching the emitted opcode.
-    // Unary instruction operands are evaluated once and passed after family arguments.
-    macro_rules! emit_selected {
+// The caller chooses the rules. Evaluate the operand once for both the instruction and the rules.
+macro_rules! emit_selected {
         ($builder:ident, $inputs:expr, $outputs:expr, $op:ident($value:expr) [$family:ident($($arg:expr),* $(,)?)]) => {{
             let operand = $value;
             $builder.emit_with($inputs, $outputs, tinywasm_types::Instruction::$op(operand),
-                |tail, data| crate::selection::$family(tail, data $(, $arg)*, operand))
+                |tail, data| super::selection::rules::$family(tail, data $(, $arg)*, operand))
         }};
         ($builder:ident, $inputs:expr, $outputs:expr, $op:ident [$family:ident($($arg:expr),* $(,)?)]) => {
             $builder.emit_with($inputs, $outputs, tinywasm_types::Instruction::$op,
-                |tail, data| crate::selection::$family(tail, data $(, $arg)*))
+                |tail, data| super::selection::rules::$family(tail, data $(, $arg)*))
         };
         ($builder:ident, $inputs:expr, $outputs:expr, $op:ident $(($($value:expr),*))?) => {
             $builder.emit($inputs, $outputs, tinywasm_types::Instruction::$op $(($($value),*))?)
         };
     }
-    #[cfg(feature = "validate")]
-    macro_rules! validate_then_visit {
+#[cfg(feature = "validate")]
+macro_rules! validate_then_visit {
         (@methods $visitor:ident; $( @$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {$(
             fn $visit(&mut self $($(,$arg: $argty)*)?) -> Self::Output {
                 if let Err(e) = self.validator.$visitor(self.position).$visit($($($arg.clone()),*)?) {
@@ -41,14 +39,13 @@ pub(crate) mod visit {
         ($($operators:tt)*) => { validate_then_visit!(@methods visitor; $($operators)*); };
     }
 
-    #[cfg(feature = "validate")]
-    macro_rules! validate_then_visit_simd {
+#[cfg(feature = "validate")]
+macro_rules! validate_then_visit_simd {
         ($($operators:tt)*) => { validate_then_visit!(@methods simd_visitor; $($operators)*); };
     }
 
-    // Optional `[family(args)]` selects rules alongside the visitor's stack effect
-    // and fallback opcode. Instructions without a family use plain emission.
-    macro_rules! lowering_ops {
+// `[family(args)]` applies selection rules. Without it, emit the opcode directly.
+macro_rules! lowering_ops {
         () => {};
         (atomic $op:ident $inputs:tt => $outputs:tt {
             $($visit:ident => $width:literal),* $(,)?
@@ -165,7 +162,7 @@ pub(crate) mod visit {
         (@size $size:ident $($context:tt)?) => { ValueLane::$size };
     }
 
-    macro_rules! impl_visit_operator {
+macro_rules! impl_visit_operator {
         ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
             $(impl_visit_operator!(@@$proposal $op $({ $($arg: $argty),* })? => $visit ($($ann:tt)*));)*
         };
@@ -191,7 +188,6 @@ pub(crate) mod visit {
         };
     }
 
-    pub(crate) use {emit_selected, impl_visit_operator, lowering_ops, visit_all_operators};
-    #[cfg(feature = "validate")]
-    pub(crate) use {validate_then_visit, validate_then_visit_simd};
-}
+pub(super) use {emit_selected, impl_visit_operator, lowering_ops, visit_all_operators};
+#[cfg(feature = "validate")]
+pub(super) use {validate_then_visit, validate_then_visit_simd};
