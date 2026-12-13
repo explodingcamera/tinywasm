@@ -1,14 +1,17 @@
 use bpaf::{Parser, ShellComp, any, construct, long, positional};
 use tinywasm::engine::Config;
 use tinywasm::types::{FuncType, WasmType, WasmValue};
-use tinywasm::{Engine, ModuleInstance, StackConfig, Store};
+use tinywasm::{Engine, Imports, Module, ModuleInstance, StackConfig, Store};
+use tinywasm_wasi::p1::{self, WasiCtx};
 
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::load_module;
 
 /// Options for running a module or invoking an export.
 pub(crate) struct RunCommand {
     invoke: Option<String>,
+    dirs: Vec<(String, String)>,
+    env: Vec<(String, String)>,
     module: String,
     args: Vec<String>,
 }
@@ -20,49 +23,93 @@ impl RunCommand {
             .help("Invoke a named export instead of the default entrypoint")
             .argument("EXPORT")
             .optional();
+        let dirs = long("dir")
+            .help("Share a host directory with a WASI guest")
+            .argument::<String>("HOST[::GUEST]")
+            .parse(|value| {
+                let (host, guest) = value.split_once("::").unwrap_or((&value, &value));
+                if host.is_empty() || guest.is_empty() {
+                    return Err("expected HOST or HOST::GUEST");
+                }
+                Ok((host.to_owned(), guest.to_owned()))
+            })
+            .many();
+        let env = long("env")
+            .help("Set an environment variable for a WASI guest")
+            .argument::<String>("NAME=VALUE")
+            .parse(|value| {
+                let (name, value) = value.split_once('=').ok_or("expected NAME=VALUE")?;
+                if name.is_empty() {
+                    return Err("expected a nonempty environment variable name");
+                }
+                Ok((name.to_owned(), value.to_owned()))
+            })
+            .many();
         let module = positional("MODULE")
             .help("Module path, or `-` to read from stdin")
             .complete_shell(ShellComp::File { mask: None });
-        let argument = positional::<String>("ARG").help("Arguments passed to the invoked Wasm function");
+        let argument = positional::<String>("ARG").help("Guest arguments or parameters for --invoke");
         // bpaf can tokenize negative numbers such as `-1` as short options.
         let negative =
             any("ARG", |value: String| (value.starts_with('-') && value.parse::<f64>().is_ok()).then_some(value))
                 .hide();
         let args = construct!([argument, negative]).many();
-        construct!(Self { invoke, module, args })
+        construct!(Self { invoke, dirs, env, module, args })
     }
 
     /// Run a module entrypoint or an exported function.
     pub(crate) fn run(self) -> Result<()> {
-        let module_path = &self.module;
-        let module = load_module(module_path, true)?;
+        let module = load_module(&self.module, true)?;
         let mut store = Store::new(Engine::new(Self::engine_config()));
-        let instance = ModuleInstance::instantiate_no_start(&mut store, &module, None)?;
+        if !module.imports.iter().any(|import| import.module.as_ref() == "wasi_snapshot_preview1") {
+            if !self.dirs.is_empty() || !self.env.is_empty() {
+                return Err("--dir and --env require a WASI Preview 1 module".into());
+            }
+            return self.run_module(&module, &mut store, None);
+        }
 
+        let guest_args = if self.invoke.is_some() { &[] } else { self.args.as_slice() };
+        let mut wasi = WasiCtx::new()
+            .inherit_stdio()
+            .with_args(core::iter::once(self.module.as_str()).chain(guest_args.iter().map(String::as_str)))?
+            .with_env(self.env.iter().map(|(name, value)| (name.as_str(), value.as_str())))?;
+        for (host, guest) in &self.dirs {
+            wasi = wasi.preopen_dir(host, guest)?;
+        }
+        store = store.with_state(wasi);
+        let result = self.run_module(&module, &mut store, Some(&p1::imports()));
+        match store.state_mut::<WasiCtx>().and_then(WasiCtx::take_exit_status) {
+            Some(0) => Ok(()),
+            Some(status) => Err(CliError::WasiExit(status)),
+            None => result,
+        }
+    }
+
+    fn run_module(&self, module: &Module, store: &mut Store, wasi_imports: Option<&Imports>) -> Result<()> {
+        let instance = ModuleInstance::instantiate_no_start(store, module, wasi_imports)?;
+        let started = instance.start(store)?.is_some();
         let Some(export) = self.invoke.as_deref() else {
-            if instance.start_func(&store)?.is_some() {
-                let _ = instance.start(&mut store)?;
+            if started && wasi_imports.is_none() {
                 return Ok(());
             }
-
-            let start = instance.func_untyped(&store, "_start").map_err(|_| {
-            format!(
-                "module has no start function or `_start` export. Use `tinywasm inspect {module_path}` or `tinywasm run --invoke <export> {module_path}`"
-            )
-        })?;
-            start.call(&mut store, &[], &mut [])?;
+            match instance.func_untyped(store, "_start") {
+                Ok(start) => start.call(store, &[], &mut [])?,
+                Err(_) if started => {}
+                Err(_) => {
+                    let module_path = &self.module;
+                    return Err(format!(
+                        "module has no start function or `_start` export. Use `tinywasm inspect {module_path}` or `tinywasm run --invoke <export> {module_path}`"
+                    ).into());
+                }
+            }
             return Ok(());
         };
 
-        if module.start_func.is_some() {
-            let _ = instance.start(&mut store)?;
-        }
-
-        let func = instance.func_untyped(&store, export)?;
-        let func_ty = func.ty(&store)?;
+        let func = instance.func_untyped(store, export)?;
+        let func_ty = func.ty(store)?;
         let params = self.parse_values(func_ty)?;
         let mut results = vec![WasmValue::I32(0); func_ty.results().len()];
-        func.call(&mut store, &params, &mut results)?;
+        func.call(store, &params, &mut results)?;
         match results.as_slice() {
             [] => {}
             [value] => println!("{value:?}"),
@@ -114,7 +161,13 @@ mod tests {
     use super::*;
 
     fn run_args(values: &[&str]) -> RunCommand {
-        RunCommand { invoke: None, module: String::new(), args: values.iter().map(|value| (*value).into()).collect() }
+        RunCommand {
+            invoke: None,
+            dirs: Vec::new(),
+            env: Vec::new(),
+            module: String::new(),
+            args: values.iter().map(|value| (*value).into()).collect(),
+        }
     }
 
     #[test]

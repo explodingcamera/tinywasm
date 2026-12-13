@@ -37,6 +37,8 @@ pub enum CliError {
     },
     #[cfg(feature = "wast")]
     ParseScript(wast::Error),
+    WasiContext(tinywasm_wasi::p1::WasiCtxError),
+    WasiExit(u32),
     Runtime(tinywasm::Error),
     Io(io::Error),
     Message(String),
@@ -61,6 +63,8 @@ impl fmt::Display for CliError {
             Self::InvalidFuelSlice { path, .. } => write!(f, "{path}: expected a positive fuel slice"),
             #[cfg(feature = "wast")]
             Self::ParseScript(source) => source.fmt(f),
+            Self::WasiContext(_) => f.write_str("failed to configure WASI"),
+            Self::WasiExit(status) => write!(f, "WASI process exited with status {status}"),
             Self::Runtime(source) => source.fmt(f),
             Self::Io(source) => source.fmt(f),
             Self::Message(message) => f.write_str(message),
@@ -93,10 +97,17 @@ impl Error for CliError {
             Self::InvalidFuelSlice { source, .. } => Some(source),
             #[cfg(feature = "wast")]
             Self::ParseScript(source) => source.source(),
+            Self::WasiContext(source) => Some(source),
             Self::Runtime(source) => source.source(),
             Self::Io(source) => source.source(),
-            Self::OutputExists { .. } | Self::Message(_) => None,
+            Self::OutputExists { .. } | Self::Message(_) | Self::WasiExit(_) => None,
         }
+    }
+}
+
+impl From<tinywasm_wasi::p1::WasiCtxError> for CliError {
+    fn from(source: tinywasm_wasi::p1::WasiCtxError) -> Self {
+        Self::WasiContext(source)
     }
 }
 

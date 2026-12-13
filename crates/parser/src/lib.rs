@@ -5,7 +5,10 @@
 ))]
 #![warn(missing_docs, rust_2018_idioms, unreachable_pub)]
 #![forbid(unsafe_code)]
-//! See [`tinywasm`](https://docs.rs/tinywasm) for documentation.
+//! Parse WebAssembly binaries into [TinyWasm](https://docs.rs/tinywasm) bytecode.
+//!
+//! Use [`parse_bytes`] for the default settings or create a [`Parser`] with
+//! [`ParserOptions`] to configure validation, resource limits, and optimization.
 
 extern crate alloc;
 

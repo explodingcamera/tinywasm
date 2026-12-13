@@ -29,6 +29,7 @@ Preliminary x86-64 benchmarks show around a 20% performance improvement over 0.1
 - Added `ParserOptions::with_checkpoint_interval` to configure how often execution checks its fuel budget.
 - Added `nightly` to enable all supported nightly optimizations, with automatic compiler capability detection.
 - Added nightly float intrinsics and portable Wasm math for `no_std`, removing the `libm` dependency.
+- Added automatic WASI Preview 1 support to the CLI, with `--dir` for directory access and `--env` for guest environment variables.
 
 ### Fixed
 

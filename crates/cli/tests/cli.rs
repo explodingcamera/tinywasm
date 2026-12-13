@@ -52,6 +52,57 @@ fn run_invoke_accepts_positional_args() {
 
 #[cfg(feature = "wat")]
 #[test]
+fn wasi_command_gets_guest_args_and_returns_exit_status() {
+    let dir = tempdir().unwrap();
+    let module = write_module(
+        &dir,
+        "wasi.wat",
+        r#"(module
+            (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func $init i32.const 8 i32.const 7 i32.store)
+            (start $init)
+            (func (export "_start")
+                i32.const 0 i32.const 16 call $args drop
+                i32.const 4 i32.load i32.load8_u i32.const 45 i32.ne
+                if unreachable end
+                i32.const 8 i32.load call $exit
+                unreachable))"#,
+    );
+
+    let output = run(&["run", &module, "--", "--guest-flag"], None);
+    assert_eq!(output.status.code(), Some(7), "{:?}", output);
+    assert!(output.stderr.is_empty(), "{:?}", output);
+}
+
+#[cfg(feature = "wat")]
+#[test]
+fn wasi_env_and_directories_are_explicit() {
+    let dir = tempdir().unwrap();
+    let module = write_module(
+        &dir,
+        "resources.wat",
+        r#"(module
+            (import "wasi_snapshot_preview1" "environ_sizes_get" (func $env (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "resources") (result i32)
+                i32.const 0 i32.const 4 call $env drop
+                i32.const 0 i32.load
+                i32.const 3 i32.const 8 call $prestat i32.eqz
+                i32.add))"#,
+    );
+    let output = stdout(run(&["run", "--invoke", "resources", &module], None));
+    assert_eq!(output.trim(), "i32(0)");
+
+    let mapping = format!("{}::/data", dir.path().display());
+    let output = stdout(run(&["run", "--invoke", "resources", "--dir", &mapping, "--env", "MODE=test", &module], None));
+    assert_eq!(output.trim(), "i32(2)");
+}
+
+#[cfg(feature = "wat")]
+#[test]
 fn compile_and_run_twasm() {
     let dir = tempdir().unwrap();
     let input = write_module(&dir, "add.wat", ADD_MODULE);

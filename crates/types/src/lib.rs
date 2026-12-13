@@ -6,7 +6,8 @@
 #![no_std]
 #![deny(unsafe_code)]
 
-//! Types used by [`tinywasm`](https://docs.rs/tinywasm) and [`tinywasm_parser`](https://docs.rs/tinywasm_parser).
+//! Modules, instructions, and values shared by [`tinywasm`](https://docs.rs/tinywasm)
+//! and [`tinywasm-parser`](https://docs.rs/tinywasm-parser).
 
 extern crate alloc;
 use alloc::boxed::Box;

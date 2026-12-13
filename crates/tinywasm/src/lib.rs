@@ -19,85 +19,113 @@
 )]
 #![deny(unsafe_code)]
 
-//! A small and portable WebAssembly interpreter.
+//! TinyWasm is a small, fast WebAssembly interpreter written in safe Rust.[^simd]
+//! It fully supports WebAssembly 3.0, including WasmGC and SIMD, as well as the
+//! threads, custom page sizes, and wide arithmetic proposals.
 //!
-//! `tinywasm` passes the full WebAssembly 3.0 core testsuite and supports the
-//! [Lime1](https://github.com/WebAssembly/tool-conventions/blob/main/Lime.md#lime1)
-//! interoperability target. It is designed for embedding in applications, tools,
-//! and `no_std + alloc` environments.
+//! You can embed TinyWasm in applications that use `std` or `no_std` with `alloc`.
+//!
+//! [^simd]: The interpreter uses `unsafe` only for optional, platform-specific SIMD optimizations.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 //!
 //! ## Getting started
 //!
-//! Use [`parse_bytes`] to parse and validate a WebAssembly module, then instantiate it
-//! in a [`Store`]. A module can be reused, while each store owns its runtime state.
+//! To call a WebAssembly function from Rust, parse the module, instantiate it in
+//! a [`Store`], and look up the export by name. Here, `add` takes two `i32`
+//! arguments and returns an `i32`.
 //!
 //! ```rust
 //! # #[cfg(feature = "parser")]
 //! # fn main() -> tinywasm::Result<()> {
 //! use tinywasm::{ModuleInstance, Store};
 //!
-//! let wasm = include_bytes!("../../../examples/wasm/add.wasm");
-//! let module = tinywasm::parse_bytes(wasm)?;
-//!
+//! let module = tinywasm::parse_bytes(include_bytes!("../../../examples/wasm/add.wasm"))?;
 //! let mut store = Store::default();
 //! let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
 //!
 //! let add = instance.func::<(i32, i32), i32>(&store, "add")?;
-//! let result = add.call(&mut store, (1, 2))?;
-//!
-//! assert_eq!(result, 3);
+//! assert_eq!(add.call(&mut store, (2, 3))?, 5);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "parser"))]
 //! # fn main() {}
 //! ```
 //!
-//! Typed functions convert Rust values directly. Use [`ModuleInstance::func_untyped`]
-//! and [`WasmValue`] when types are selected at runtime. References such as [`StructRef`]
-//! and [`ExternRef`] are owned handles tied to their store. Cloning a managed reference
-//! keeps its referent live.
+//! The example passes `None` to [`ModuleInstance::instantiate`] because `add.wasm`
+//! has no imports. To supply host functions, memories, tables, globals, tags, or
+//! exports from other modules, register them in [`Imports`] and pass `Some(&imports)`.
 //!
-//! Construct a store with a custom [`Engine`] and [`engine::Config`] to configure
-//! stack limits, fuel, and GC collection. A [`ResourceLimiter`] can bound guest memory,
-//! table, and GC heap growth.
+//! [`ModuleInstance::func`] checks the signature when you look up the export.
+//! If you only know the signature at runtime, use [`ModuleInstance::func_untyped`]
+//! and pass arguments as [`WasmValue`]s.
 //!
-//! ## References and GC
+//! See the [examples](https://github.com/explodingcamera/tinywasm/tree/next/examples)
+//! for more ways to connect a module to its host.
 //!
-//! Runtime references belong to a [`Store`]. Passing a reference to another store
-//! returns [`Trap::InvalidStore`]. Managed references are cloneable owned handles, and
-//! their referents become collectible after the last handle is dropped. Nullable typed
-//! parameters and results use `Option<T>`. Use [`RefValue`] for dynamic reference values
-//! and [`Store::gc`] to request collection explicitly.
+//! ## Stores and references
 //!
-//! For more examples, see the [`examples`](https://github.com/explodingcamera/tinywasm/tree/next/examples) directory.
+//! You can instantiate the same [`Module`] in multiple stores. Each store owns
+//! its runtime state. Passing a reference from one store to another returns
+//! [`Trap::InvalidStore`]. In typed calls, `Option<T>` represents a nullable
+//! reference. For untyped calls, use [`RefValue`].
+//!
+//! Handles such as [`StructRef`] and [`ExternRef`] keep the referenced object
+//! alive. Once the last handle is dropped and the guest can no longer reach
+//! the object, the garbage collector can reclaim it. Use [`Store::gc`] to
+//! request a collection.
+//!
+//! ## Validation and resource limits
+//!
+//! When loading Wasm from an untrusted source, keep the `validate` feature and
+//! `ParserOptions::validation` enabled. Both are on by default. Without validation,
+//! malformed modules can cause a panic during instantiation or execution.
+//!
+//! Validation doesn't limit resource use. Set `parser::ParseLimits` to bound
+//! input size and expansion during parsing. When creating an [`Engine`], use
+//! [`engine::Config`] to set stack limits and attach a [`ResourceLimiter`]
+//! to control memory growth, table growth, and GC allocations.
+//!
+//! To give control back to the host periodically, use [`Function::call_resumable`]
+//! and [`FuncExecution::resume_with_fuel`]. By default, fuel counts interpreter
+//! steps. If you have a deadline, check it between calls to `resume_with_fuel`.
+//!
+//! ## Precompiled modules
+//!
+//! TinyWasm translates Wasm into interpreter bytecode during parsing. With the
+//! `archive` feature, you can save that bytecode with `Module::serialize_twasm`
+//! and load it with `Module::try_from_twasm` on subsequent runs.
+//!
+//! Only load `.twasm` archives from trusted sources. The loader checks the header
+//! and encoding but skips WebAssembly validation. Regenerate archives when you
+//! upgrade to an incompatible bytecode version.
 //!
 //! ## Cargo features
 //!
-//! - **`full`:** Enables `archive`, `debug`, `parallel-parser`, `parser`, `state`, and `validate`. Enabled by default.
-//! - **`std`:** Enables parsing from files and streams, shared memory handles, and blocking atomic wait/notify across stores. Enabled by default.
-//! - **`nightly`:** Enables nightly-only optimizations (if the compiler supports them). Enabled by default.
-//! - **`simd-intrinsics`:** Enables architecture-specific SIMD implementations where available, using `unsafe` internally. Enabled by default.
-//! - **`parser`:** Enables `tinywasm-parser` and top-level parse helpers. Enabled by default.
-//! - **`validate`:** Enables WebAssembly validation while parsing. Enabled by default and configurable through [`ParserOptions`](parser::ParserOptions).
-//! - **`parallel-parser`:** Parallelizes function parsing when `std` is enabled. Enabled by default.
-//! - **`archive`:** Enables serialization and deserialization of the internal `twasm` format. Enabled by default.
-//! - **`state`:** Adds store-owned host state for access from host callbacks. Enabled by default.
-//! - **`debug`:** Derives `Debug` for runtime types and enables detailed error formatting. Enabled by default.
+//! The default features are `full`, `std`, `nightly`, and `simd-intrinsics`.
+//! For a `no_std` build, disable default features and enable the ones you need.
+//! For example, an application that only loads `.twasm` archives can enable
+//! `archive` alone to omit the parser and validator.
+//!
+//! ### Features included in `full`
+//!
+//! - **`parser`:** Parses WebAssembly binaries with `tinywasm-parser`.
+//! - **`validate`:** Validates modules during parsing. Configure it with `parser::ParserOptions`.
+//! - **`parallel-parser`:** Parses function bodies in parallel when `std` is enabled.
+//! - **`archive`:** Reads and writes `.twasm` archives.
+//! - **`state`:** Lets host callbacks access application state stored in a [`Store`].
+//! - **`debug`:** Derives `Debug` for runtime types and enables detailed error messages.
+//!
+//! ### Other features
+//!
+//! - **`std`:** Enables parsing from files and streams, shared memory handles, and blocking atomic wait/notify across stores.
+//! - **`nightly`:** Enables the nightly optimizations supported by your compiler.
+//! - **`simd-intrinsics`:** Uses platform-specific SIMD instructions where available.
 //! - **`send`:** Makes stores and store-local handles movable across threads.
 //! - **`portable-atomic`:** Supports targets without native atomic compare-and-swap.
-//! - **`canonicalize-nans`:** Uses a [canonical NaN](https://en.wikipedia.org/wiki/NaN#Canonical_NaN) for normalized NaN results.
-//! - **`guest-debug`:** Exposes module-internal by-index inspection APIs (`*_by_index`).
-//! - **`log`:** Enables integration with the `log` crate.
-//!
-//! ## Imports
-//!
-//! To provide imports to a module, you can use the [`Imports`] struct.
-//! This struct allows you to register custom functions, globals, memories, tables,
-//! tags, and other modules to be linked into the module when it is instantiated.
-//!
-//! See the [`Imports`] documentation for more information.
+//! - **`canonicalize-nans`:** Normalizes NaN results to a canonical NaN.
+//! - **`guest-debug`:** Lets you inspect non-exported items by index with `*_by_index` methods.
+//! - **`log`:** Enables logging through the `log` crate.
 
 #[macro_use]
 mod macros;

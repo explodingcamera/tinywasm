@@ -820,6 +820,7 @@ dependencies = [
  "supports-color",
  "tempfile",
  "tinywasm",
+ "tinywasm-wasi",
  "wast",
  "wat",
 ]
