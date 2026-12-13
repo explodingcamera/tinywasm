@@ -31,6 +31,7 @@ impl PendingTail {
     }
 
     /// Copies at most seven pending instructions, including the incoming instruction.
+    #[inline(always)]
     pub(crate) fn suffix<const N: usize>(&self) -> Option<[Instruction; N]> {
         const { assert!(N > 0 && N <= LOOKBEHIND + 1) };
         let pending = &self.instructions[..self.len];

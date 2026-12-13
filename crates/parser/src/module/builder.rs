@@ -1,6 +1,6 @@
 use super::{Validator, sections};
 #[cfg(parallel_parser)]
-use crate::compiler::{FunctionValidation, parallel};
+use crate::compiler::parallel;
 use crate::{
     ParseError, ParseLimitKind, ParserOptions, Result, SectionKind, TypeKind,
     compiler::{FunctionCode, FunctionCompiler, FunctionContext, ModuleMetadata},
@@ -23,7 +23,8 @@ pub(crate) struct ModuleBuilder<'a> {
 
     pub(crate) start_func: Option<u32>,
     pub(crate) types: TypeSection,
-    pub(crate) code_type_addrs: Box<[u32]>,
+    // Imported functions are the prefix. The remaining entries align with code_results.
+    func_type_idxs: Vec<u32>,
     code_results: Box<[ValueCounts]>,
     pub(crate) exports: Shared<[Export]>,
     code: Vec<FunctionCode>,
@@ -36,6 +37,7 @@ pub(crate) struct ModuleBuilder<'a> {
     pub(crate) elements: Box<[Element]>,
     pub(crate) end_reached: bool,
     imported_func_count: usize,
+    imported_memory_count: usize,
     global_types: Vec<WasmType>,
 
     #[cfg(parallel_parser)]
@@ -47,7 +49,7 @@ impl<'a> ModuleBuilder<'a> {
         if self.compiler_metadata.is_none() {
             self.compiler_metadata = Some(ModuleMetadata::new(
                 &self.types,
-                &self.code_type_addrs,
+                &self.func_type_idxs[self.imported_func_count..],
                 &self.imports,
                 &self.globals,
                 &self.memory_types,
@@ -64,35 +66,38 @@ impl<'a> ModuleBuilder<'a> {
         validator: Option<&mut Validator>,
         options: &ParserOptions,
     ) -> Result<()> {
-        #[cfg(feature = "validate")]
-        let mut validator = validator;
         #[cfg(not(feature = "validate"))]
         let _ = validator;
+
+        macro_rules! check_section {
+            ($reader:ident, $validate:ident) => {
+                options.limits.check(ParseLimitKind::SectionItems, $reader.count() as usize)?;
+                #[cfg(feature = "validate")]
+                if let Some(validator) = validator {
+                    validator.$validate(&$reader)?;
+                }
+            };
+        }
+
         match payload {
             Payload::Version { num: _num, encoding, range: _range } => {
                 #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
+                if let Some(validator) = validator {
                     validator.version(_num, encoding, &_range)?;
                 }
                 if let wasmparser::Encoding::Component = encoding {
                     return Err(ParseError::InvalidEncoding(encoding));
                 }
             }
-            Payload::StartSection { func, range } => {
+            Payload::StartSection { func, range: _range } => {
                 #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.start_section(func, &range)?;
+                if let Some(validator) = validator {
+                    validator.start_section(func, &_range)?;
                 }
-                #[cfg(not(feature = "validate"))]
-                let _ = range;
                 self.start_func = Some(func);
             }
             Payload::TypeSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.type_section(&reader)?;
-                }
+                check_section!(reader, type_section);
                 let mut types = Vec::with_capacity(reader.count() as usize);
                 let mut rec_group_lengths = Vec::with_capacity(reader.count() as usize);
                 for group in reader {
@@ -113,19 +118,11 @@ impl<'a> ModuleBuilder<'a> {
                 };
             }
             Payload::GlobalSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.global_section(&reader)?;
-                }
+                check_section!(reader, global_section);
                 self.globals = sections::convert_globals(reader, &mut self.global_types)?;
             }
             Payload::TableSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.table_section(&reader)?;
-                }
+                check_section!(reader, table_section);
                 let mut tables = Vec::with_capacity(reader.count() as usize);
                 for table in reader {
                     let table = table?;
@@ -150,22 +147,14 @@ impl<'a> ModuleBuilder<'a> {
                 self.tables = tables.into_boxed_slice();
             }
             Payload::MemorySection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.memory_section(&reader)?;
-                }
+                check_section!(reader, memory_section);
                 self.memory_types = reader
                     .into_iter()
                     .map(|memory| Ok(sections::convert_memory_type(memory?)))
                     .collect::<Result<_>>()?;
             }
             Payload::TagSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.tag_section(&reader)?;
-                }
+                check_section!(reader, tag_section);
                 let mut tags = Vec::with_capacity(reader.count() as usize);
                 for tag in reader {
                     let tag = sections::convert_tag_type(tag?);
@@ -181,44 +170,30 @@ impl<'a> ModuleBuilder<'a> {
             }
             Payload::ElementSection(reader) => {
                 debug!("Found element section");
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.element_section(&reader)?;
-                }
+                check_section!(reader, element_section);
                 self.elements = reader
                     .into_iter()
                     .map(|element| sections::convert_element(element?, &self.global_types))
                     .collect::<Result<_>>()?;
             }
             Payload::DataSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.data_section(&reader)?;
-                }
+                check_section!(reader, data_section);
                 self.data = reader
                     .into_iter()
                     .map(|data| sections::convert_data(data?, &self.global_types))
                     .collect::<Result<_>>()?;
             }
-            Payload::DataCountSection { count, range } => {
+            Payload::DataCountSection { count, range: _range } => {
                 debug!("Found data count section");
                 options.limits.check(ParseLimitKind::SectionItems, count as usize)?;
                 #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.data_count_section(count, &range)?;
+                if let Some(validator) = validator {
+                    validator.data_count_section(count, &_range)?;
                 }
-                #[cfg(not(feature = "validate"))]
-                let _ = (count, range);
             }
             Payload::FunctionSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.function_section(&reader)?;
-                }
-                let mut type_addrs = Vec::with_capacity(reader.count() as usize);
+                check_section!(reader, function_section);
+                self.func_type_idxs.reserve_exact(reader.count() as usize);
                 let mut results = Vec::with_capacity(reader.count() as usize);
                 for ty_idx in reader {
                     let ty_idx = ty_idx?;
@@ -227,10 +202,9 @@ impl<'a> ModuleBuilder<'a> {
                         .get(ty_idx)
                         .and_then(SubType::as_func)
                         .ok_or(ParseError::InvalidTypeReference { expected: TypeKind::Function, index: ty_idx })?;
-                    type_addrs.push(ty_idx);
+                    self.func_type_idxs.push(ty_idx);
                     results.push(ValueCounts::from_iter(ty.results()));
                 }
-                self.code_type_addrs = type_addrs.into_boxed_slice();
                 self.code_results = results.into_boxed_slice();
             }
             Payload::ImportSection(reader) => {
@@ -252,7 +226,7 @@ impl<'a> ModuleBuilder<'a> {
                     }
                 }
                 #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
+                if let Some(validator) = validator {
                     validator.import_section(&reader)?;
                 }
                 let mut imports = Vec::with_capacity(reader.count() as usize);
@@ -266,9 +240,10 @@ impl<'a> ModuleBuilder<'a> {
                                     index: type_idx,
                                 });
                             }
-                            self.imported_func_count += 1;
+                            self.func_type_idxs.push(type_idx);
                         }
                         ImportKind::Global(ty) => self.global_types.push(ty.ty),
+                        ImportKind::Memory(_) => self.imported_memory_count += 1,
                         ImportKind::Tag(tag) => {
                             let ty = self.types.get(tag.type_idx).and_then(SubType::as_func).ok_or(
                                 ParseError::InvalidTypeReference { expected: TypeKind::Function, index: tag.type_idx },
@@ -277,29 +252,24 @@ impl<'a> ModuleBuilder<'a> {
                                 return Err(ParseError::Other("tag import type must not have results"));
                             }
                         }
-                        _ => {}
+                        ImportKind::Table(_) => {}
                     }
                     imports.push(import);
                 }
+                self.imported_func_count = self.func_type_idxs.len();
                 self.imports = imports.into_boxed_slice();
             }
             Payload::ExportSection(reader) => {
-                options.limits.check(ParseLimitKind::SectionItems, reader.count() as usize)?;
-                #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.export_section(&reader)?;
-                }
+                check_section!(reader, export_section);
                 self.exports =
                     reader.into_iter().map(|export| sections::convert_export(export?)).collect::<Result<_>>()?;
             }
-            Payload::End(offset) => {
+            Payload::End(_offset) => {
                 debug!("Reached end of module");
                 #[cfg(feature = "validate")]
-                if let Some(validator) = validator.as_mut() {
-                    validator.end(offset)?;
+                if let Some(validator) = validator {
+                    validator.end(_offset)?;
                 }
-                #[cfg(not(feature = "validate"))]
-                let _ = offset;
                 self.end_reached = true;
             }
             Payload::CustomSection(_reader) => {
@@ -367,17 +337,14 @@ impl<'a> ModuleBuilder<'a> {
         };
 
         let ordinal = self.code.len();
-        let ty_idx =
-            *self.code_type_addrs.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
+        let results =
+            *self.code_results.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
+        let index = self.imported_func_count + ordinal;
         let context = FunctionContext {
-            ty_idx,
-            self_func_addr: self
-                .imported_func_count
-                .checked_add(ordinal)
-                .and_then(|idx| u32::try_from(idx).ok())
-                .ok_or(ParseError::Other("function index is too large"))?,
+            ty_idx: self.func_type_idxs[index],
+            self_func_addr: u32::try_from(index).map_err(|_| ParseError::Other("function index is too large"))?,
             imported_func_count: self.imported_func_count as u32,
-            function_results: self.code_results[ordinal],
+            function_results: results,
         };
         self.prepare_compiler_metadata();
         let metadata = self.compiler_metadata.as_ref().unwrap();
@@ -397,49 +364,32 @@ impl<'a> ModuleBuilder<'a> {
 
         #[cfg(parallel_parser)]
         if self.pending_functions.is_some() {
-            #[cfg(feature = "validate")]
-            let func_to_validate = validator.map(|validator| validator.code_section_entry(&function)).transpose()?;
-            #[cfg(not(feature = "validate"))]
-            let func_to_validate = None;
-            return self.queue_function(parallel::FunctionBodyInput::Borrowed(function), func_to_validate);
+            return self.queue_function(function, validator);
         }
 
         self.compile_function(function, validator, options)
     }
 
     #[cfg(parallel_parser)]
-    pub(crate) fn queue_owned_code_section(
+    pub(crate) fn queue_code_section(
         &mut self,
         count: u32,
         body_offset: u64,
-        section_bytes: Shared<[u8]>,
+        section_bytes: &'a [u8],
         validator: Option<&mut Validator>,
     ) -> Result<()> {
         #[cfg(feature = "validate")]
         let mut validator = validator;
         #[cfg(not(feature = "validate"))]
         let _ = validator;
-        let mut reader = wasmparser::BinaryReader::new(&section_bytes, body_offset);
+        let mut reader = wasmparser::BinaryReader::new(section_bytes, body_offset);
         for _ in 0..count {
-            let body_reader = reader.read_reader()?;
-            let body_range = body_reader.range();
-            let body_start = (body_range.start - body_offset) as usize;
-            let body_end = (body_range.end - body_offset) as usize;
+            let function = wasmparser::FunctionBody::new(reader.read_reader()?);
             #[cfg(feature = "validate")]
-            let func_to_validate = {
-                let function = wasmparser::FunctionBody::new(body_reader);
-                validator.as_mut().map(|validator| validator.code_section_entry(&function)).transpose()?
-            };
+            let validation = validator.as_deref_mut();
             #[cfg(not(feature = "validate"))]
-            let func_to_validate = None;
-            self.queue_function(
-                parallel::FunctionBodyInput::Owned(parallel::OwnedFunctionBody {
-                    section_bytes: section_bytes.clone(),
-                    body_range: body_start..body_end,
-                    body_offset: body_range.start,
-                }),
-                func_to_validate,
-            )?;
+            let validation = None;
+            self.queue_function(function, validation)?;
         }
 
         if reader.bytes_remaining() != 0 {
@@ -450,18 +400,21 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     #[cfg(parallel_parser)]
-    fn queue_function(
-        &mut self,
-        body: parallel::FunctionBodyInput<'a>,
-        func_to_validate: Option<FunctionValidation>,
-    ) -> Result<()> {
-        let ordinal = self.code.len() + self.pending_functions.as_ref().map_or(0, Vec::len);
+    fn queue_function(&mut self, body: wasmparser::FunctionBody<'a>, validator: Option<&mut Validator>) -> Result<()> {
+        #[cfg(feature = "validate")]
+        let func_to_validate = validator.map(|validator| validator.code_section_entry(&body)).transpose()?;
+        #[cfg(not(feature = "validate"))]
+        let func_to_validate = {
+            let _ = validator;
+            None
+        };
+        let pending =
+            self.pending_functions.as_mut().ok_or(ParseError::Other("function queued without pending storage"))?;
+        let ordinal = self.code.len() + pending.len();
         let results =
             *self.code_results.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
-        let ty_idx =
-            *self.code_type_addrs.get(ordinal).ok_or(ParseError::Other("code entry has no function signature"))?;
-        let job = parallel::PendingFunction { ordinal, results, func_to_validate, ty_idx, body };
-        self.pending_functions.as_mut().ok_or(ParseError::Other("function queued without pending storage"))?.push(job);
+        let ty_idx = self.func_type_idxs[self.imported_func_count + ordinal];
+        pending.push(parallel::PendingFunction { ordinal, results, func_to_validate, ty_idx, body });
         Ok(())
     }
 
@@ -491,38 +444,23 @@ impl<'a> ModuleBuilder<'a> {
             return Err(ParseError::EndNotReached);
         }
 
-        if self.code_type_addrs.len() != self.code.len() {
+        if self.code_results.len() != self.code.len() {
             return Err(ParseError::Other("Code and code type address count mismatch"));
         }
 
-        let func_type_idxs = self
-            .imports
-            .iter()
-            .filter_map(|import| match import.kind {
-                ImportKind::Function(type_idx) => Some(type_idx),
-                _ => None,
+        let skip_local_memory_allocation = !self.memory_types.is_empty()
+            && !self.code.iter().any(|code| code.uses_local_memory)
+            && !self.exports.iter().any(|export| {
+                export.kind == ExternalKind::Memory && export.index as usize >= self.imported_memory_count
             })
-            .chain(self.code_type_addrs.iter().copied())
-            .collect();
-
-        let imported_memory_count =
-            self.imports.iter().filter(|import| matches!(import.kind, ImportKind::Memory(_))).count();
-        let uses_local_memory = self.code.iter().any(|code| code.uses_local_memory);
-        let exports_local_memory = self
-            .exports
-            .iter()
-            .any(|export| export.kind == ExternalKind::Memory && export.index as usize >= imported_memory_count);
-        let initializes_local_memory = self
-            .data
-            .iter()
-            .any(|data| matches!(data.kind, DataKind::Active { mem, .. } if mem as usize >= imported_memory_count));
-        let skip_local_memory_allocation =
-            !self.memory_types.is_empty() && !uses_local_memory && !exports_local_memory && !initializes_local_memory;
+            && !self.data.iter().any(
+                |data| matches!(data.kind, DataKind::Active { mem, .. } if mem as usize >= self.imported_memory_count),
+            );
 
         let funcs = self
             .code
             .into_iter()
-            .zip(self.code_type_addrs)
+            .zip(self.func_type_idxs[self.imported_func_count..].iter().copied())
             .zip(self.code_results)
             .map(|((code, ty_idx), results)| {
                 let ty =
@@ -543,7 +481,7 @@ impl<'a> ModuleBuilder<'a> {
         Ok(ModuleInner {
             funcs,
             types: self.types,
-            func_type_idxs,
+            func_type_idxs: self.func_type_idxs.into_boxed_slice(),
             globals: self.globals,
             tables: self.tables,
             imports: self.imports,

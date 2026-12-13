@@ -1,36 +1,14 @@
 use super::{FunctionCode, FunctionCompiler, FunctionContext, FunctionValidation, ModuleMetadata};
 use crate::{ParseError, ParserOptions, Result};
 use alloc::vec::Vec;
-use core::ops::Range;
-use tinywasm_types::{Shared, ValueCounts};
-
-pub(crate) enum FunctionBodyInput<'a> {
-    Borrowed(wasmparser::FunctionBody<'a>),
-    Owned(OwnedFunctionBody),
-}
-
-impl FunctionBodyInput<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Borrowed(func) => func.as_bytes().len(),
-            Self::Owned(body) => body.body_range.len(),
-        }
-    }
-}
-
-pub(crate) struct OwnedFunctionBody {
-    // Queued functions share one copy of the streamed code section.
-    pub section_bytes: Shared<[u8]>,
-    pub body_range: Range<usize>,
-    pub body_offset: u64,
-}
+use tinywasm_types::ValueCounts;
 
 pub(crate) struct PendingFunction<'a> {
     pub ordinal: usize,
     pub results: ValueCounts,
     pub func_to_validate: Option<FunctionValidation>,
     pub ty_idx: u32,
-    pub body: FunctionBodyInput<'a>,
+    pub body: wasmparser::FunctionBody<'a>,
 }
 
 const MIN_FUNCTIONS: usize = 8;
@@ -71,15 +49,7 @@ fn compile_chunk(
             imported_func_count: imported_func_count as u32,
             function_results: job.results,
         };
-        let body = match job.body {
-            FunctionBodyInput::Borrowed(func) => func,
-            FunctionBodyInput::Owned(ref body) => {
-                let reader =
-                    wasmparser::BinaryReader::new(&body.section_bytes[body.body_range.clone()], body.body_offset);
-                wasmparser::FunctionBody::new(reader)
-            }
-        };
-        let code = compiler.compile(body, job.func_to_validate, metadata, context, options)?;
+        let code = compiler.compile(job.body, job.func_to_validate, metadata, context, options)?;
         codes.push(code);
     }
 
@@ -98,20 +68,34 @@ pub(crate) fn compile_pending(
     }
     let code_count = pending.len();
     let chunk_size = pending.len().div_ceil(num_workers);
-    let chunk_bytes = pending.iter().map(|job| job.body.len()).sum::<usize>().div_ceil(num_workers);
+    let (mut remaining_bytes, largest_body) =
+        pending.iter().map(|job| job.body.as_bytes().len()).fold((0, 0), |(sum, max), len| (sum + len, max.max(len)));
+    let chunk_bytes = remaining_bytes.div_ceil(num_workers);
+    // Keep the original grouping for small or evenly sized bodies.
+    let rebalance = chunk_bytes >= MIN_CODE_SECTION_BYTES && largest_body > chunk_bytes / 2;
     std::thread::scope(|scope| {
         let mut jobs = pending.into_iter();
         let mut handles = Vec::with_capacity(num_workers);
         while let Some(first) = jobs.next() {
+            let workers_left = num_workers - handles.len();
+            let target = if rebalance { remaining_bytes.div_ceil(workers_left) } else { chunk_bytes };
             let mut chunk = Vec::with_capacity(chunk_size);
-            let mut bytes = first.body.len();
+            let mut bytes = first.body.as_bytes().len();
             chunk.push(first);
-            while bytes < chunk_bytes
-                && let Some(job) = jobs.next()
-            {
-                bytes += job.body.len();
+            while workers_left == 1 || bytes < target {
+                // Leave the next body for another worker if it would overshoot by more.
+                if rebalance
+                    && workers_left > 1
+                    && let Some(next) = jobs.as_slice().first()
+                    && (bytes + next.body.as_bytes().len()).abs_diff(target) > target - bytes
+                {
+                    break;
+                }
+                let Some(job) = jobs.next() else { break };
+                bytes += job.body.as_bytes().len();
                 chunk.push(job);
             }
+            remaining_bytes -= bytes;
             handles.push(scope.spawn(move || compile_chunk(chunk, metadata, options, imported_func_count)));
         }
 

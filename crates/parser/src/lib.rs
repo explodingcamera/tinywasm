@@ -292,6 +292,8 @@ impl Parser {
     /// Parse a [`Module`] from a stream. Requires `std` feature.
     pub fn parse_module_stream(&self, mut stream: impl std::io::Read) -> Result<Module> {
         let mut validator = self.validator();
+        #[cfg(parallel_parser)]
+        let code_section = core::cell::OnceCell::new();
         let mut module = ModuleBuilder::default();
         let mut buffer = alloc::vec::Vec::new();
         let mut parser = wasmparser::Parser::new(0);
@@ -349,8 +351,10 @@ impl Parser {
                         }
 
                         let section_end = buffer_offset + section_size;
-                        let section_bytes = tinywasm_types::Shared::<[u8]>::from(&buffer[buffer_offset..section_end]);
-                        module.queue_owned_code_section(count, parser.offset(), section_bytes, validator.as_mut())?;
+                        // Keep the single code section alive while the read buffer is reused.
+                        let section_bytes = code_section
+                            .get_or_init(|| alloc::boxed::Box::<[u8]>::from(&buffer[buffer_offset..section_end]));
+                        module.queue_code_section(count, parser.offset(), section_bytes, validator.as_mut())?;
                         parser.skip_section();
                         buffer_offset = section_end;
                         continue;
