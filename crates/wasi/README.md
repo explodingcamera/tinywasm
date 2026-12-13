@@ -1,4 +1,4 @@
-# `tinywasm-wasi`
+# <b>`tinywasm-wasi`</b>
 
 `tinywasm-wasi` provides experimental WASI Preview 1 support for [TinyWasm](https://docs.rs/tinywasm), primarily on Unix. Windows support is limited.
 

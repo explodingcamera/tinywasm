@@ -1,4 +1,4 @@
-# `tinywasm-types`
+# <b>`tinywasm-types`</b>
 
 `tinywasm-types` defines the modules, instructions, and values shared by [`tinywasm`](https://crates.io/crates/tinywasm) and [`tinywasm-parser`](https://crates.io/crates/tinywasm-parser).
 

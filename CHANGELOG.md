@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Preliminary x86-64 benchmarks show around a 20% performance improvement over 0.11.0 on nightly, depending on the workload.
+This release introduces accumulator registers and improves both instruction dispatch and memory access. On an AMD Ryzen 7 5800X with Rust nightly, tail calls, and SIMD, CoreMark scored 68% higher and execution benchmarks took 42% less time on average compared with 0.11.0.
 
 ### Breaking Changes
 

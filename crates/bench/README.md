@@ -1,4 +1,4 @@
-# Benchmarks
+# <b>`bench`</b>
 
 ```sh
 cargo bench-suite

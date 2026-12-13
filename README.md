@@ -42,7 +42,7 @@ See the [API docs](https://docs.rs/tinywasm) and [Cargo features](https://docs.r
 You can call the same `add` function from the [CLI](./crates/cli/README.md):
 
 ```sh
-cargo +nightly install tinywasm-cli
+cargo +nightly install tinywasm-cli@0.12.0-beta.2
 tinywasm run --invoke add add.wasm 2 3
 ```
 
@@ -52,7 +52,7 @@ To run a WASI Preview 1 program, omit `--invoke`:
 tinywasm run app.wasm -- arg1 arg2
 ```
 
-## Examples
+## Demos
 
 - [Doom](./examples/doom) - Run the game in WebAssembly and handle input and graphics in Rust.
 - [CPython](./crates/cli/README.md) - Run Python from the CLI

@@ -1,4 +1,4 @@
-# `tinywasm-parser`
+# <b>`tinywasm-parser`</b>
 
 `tinywasm-parser` parses WebAssembly binaries and translates them into [TinyWasm](https://docs.rs/tinywasm) bytecode.
 
