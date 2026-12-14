@@ -167,3 +167,39 @@ fn recursive_self_call_reports_value_stack_exhaustion() -> tinywasm::Result<()> 
     assert_eq!(function.call(&mut store, 0)?, 0);
     Ok(())
 }
+
+#[test]
+fn unused_lanes_preserve_callers_and_are_discarded_on_tail_calls() -> tinywasm::Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module
+          (func $leaf (result i32) i32.const 42)
+          (func $tail (result i32) (local i64 v128)
+            i64.const 9 local.set 0
+            v128.const i64x2 1 2 local.set 1
+            return_call $leaf)
+          (func (export "run") (result i32)
+            i64.const 7
+            v128.const i64x2 3 4
+            call $leaf drop
+            call $tail drop
+            i64x2.extract_lane 0
+            i64.add
+            i32.wrap_i64))"#,
+    )
+    .unwrap();
+    let module = tinywasm::parse_bytes(&wasm)?;
+    let mut store = Store::new(Engine::new(Config::new().with_value_stack(StackConfig::dynamic(0, 4))));
+    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+    let function = instance.func::<(), i32>(&store, "run")?;
+    assert_eq!(function.call(&mut store, ())?, 10);
+    let mut execution = function.call_resumable(&mut store, ())?;
+    loop {
+        match execution.resume_with_fuel(1)? {
+            tinywasm::ExecProgress::Completed(result) => {
+                assert_eq!(result, 10);
+                return Ok(());
+            }
+            tinywasm::ExecProgress::Suspended => {}
+        }
+    }
+}
