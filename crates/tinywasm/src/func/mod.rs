@@ -1,7 +1,6 @@
 use crate::interpreter::stack::{CallFrame, StackBase};
 use crate::reference::StoreItem;
 use crate::{Error, InterpreterRuntime, Result, Store};
-use alloc::format;
 use core::hint::cold_path;
 use tinywasm_types::{FuncAddr, FuncType, ModuleInstanceId};
 
@@ -112,11 +111,7 @@ impl Function {
         let func_ty = store.state.get_canonical_func_type(type_addr);
         if func_ty.params().len() != params.len() {
             cold_path();
-            return Err(Error::Other(format!(
-                "param count mismatch: expected {}, got {}",
-                func_ty.params().len(),
-                params.len()
-            )));
+            return Err(Error::ParameterCountMismatch { expected: func_ty.params().len(), actual: params.len() });
         }
 
         for param in params {
@@ -127,20 +122,14 @@ impl Function {
 
         if !func_ty.params().iter().zip(params).all(|(ty, param)| store.value_matches_type(param, *ty)) {
             cold_path();
-            #[cfg(feature = "debug")]
-            return Err(Error::Other(format!(
-                "param type mismatch: expected {:?}, got {:?}",
+            return Err(Error::Other(error_message!(
+                "param type mismatch" | "param type mismatch: expected {:?}, got {:?}",
                 func_ty.params(),
                 params.iter().map(|v| v.ty()).collect::<alloc::vec::Vec<_>>()
             )));
-            #[cfg(not(feature = "debug"))]
-            return Err(Error::Other("param type mismatch".into()));
         }
         if func_ty.results().len() != result_count {
-            return Err(Error::Other(format!(
-                "result count mismatch: expected {}, got {result_count}",
-                func_ty.results().len()
-            )));
+            return Err(Error::ResultCountMismatch { expected: func_ty.results().len(), actual: result_count });
         }
         Ok(())
     }
@@ -168,7 +157,7 @@ impl Function {
                 .value_stack
                 .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)
                 .inspect_err(|_| store.value_stack.truncate_to_base(value_stack_base))?;
-            let callframe = CallFrame::new(self.addr(), locals_base, wasm_locals);
+            let callframe = CallFrame::new(self.addr(), locals_base);
             InterpreterRuntime::exec(store, callframe, call_stack_base).inspect_err(|_| {
                 store.call_stack.truncate_to(call_stack_base);
                 store.value_stack.truncate_to_base(value_stack_base);
@@ -192,11 +181,21 @@ impl Function {
             };
             return match host.typed_callback() {
                 Some(callback) => {
-                    store.push_typed_values::<false>(type_addr, params, value_stack_base)?;
-                    callback
-                        .call_stack(store, self.module_id, type_addr)
+                    let arguments = store.push_call_values::<false, true>(type_addr, params, value_stack_base)?;
+                    let results = callback
+                        .call(store, self.module_id, type_addr, arguments)
                         .inspect_err(|_| store.value_stack.truncate_to_base(value_stack_base))?;
-                    store.take_typed_results(type_addr, value_stack_base)
+                    let result = (|| {
+                        let mut values = store.call_value_iter(
+                            type_addr,
+                            crate::store::FuncValueTypes::Results,
+                            value_stack_base,
+                            Some(results),
+                        )?;
+                        R::from_wasm_values(&mut values)
+                    })();
+                    store.value_stack.truncate_to_base(value_stack_base);
+                    result
                 }
                 None => {
                     let ty = store.state.get_canonical_func_type(type_addr);
@@ -217,12 +216,12 @@ impl Function {
             let wasm = store.code.funcs.wasm(self.addr());
             (wasm.type_addr, wasm.func.params, wasm.func.locals, wasm.func.max_stack)
         };
-        store.push_typed_values::<false>(type_addr, params, value_stack_base)?;
+        store.push_call_values::<false, false>(type_addr, params, value_stack_base)?;
         let locals_base = store
             .value_stack
             .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)
             .inspect_err(|_| store.value_stack.truncate_to_base(value_stack_base))?;
-        let callframe = CallFrame::new(self.addr(), locals_base, wasm_locals);
+        let callframe = CallFrame::new(self.addr(), locals_base);
         InterpreterRuntime::exec(store, callframe, call_stack_base).inspect_err(|_| {
             store.call_stack.truncate_to(call_stack_base);
             store.value_stack.truncate_to_base(value_stack_base);

@@ -84,7 +84,7 @@ impl Function {
                 store.value_stack.clear();
                 store.push_wasm_values(params)?;
                 let locals_base = store.value_stack.enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)?;
-                let callframe = CallFrame::new(self.addr(), locals_base, wasm_locals);
+                let callframe = CallFrame::new(self.addr(), locals_base);
 
                 Ok(ExecState::Running { callframe, root_func_addr: self.addr() })
             })();
@@ -144,9 +144,9 @@ impl ExecutionInner<'_> {
 impl FuncExecution<'_> {
     /// Resume execution with the given fuel budget.
     ///
-    /// Fuel is checked at taken branches, calls, returns, throws, and synthetic checkpoints, so
-    /// execution may overshoot the requested fuel. By default, checkpoints target 1,024 emitted
-    /// interpreter instructions, with up to three extra instructions for pending fusion.
+    /// Fuel is checked at control-flow boundaries and synthetic checkpoints, so execution may
+    /// overshoot the requested fuel. Checkpoints target 1,024 emitted interpreter instructions by
+    /// default. Accumulator spills and reloads can extend a checkpoint interval.
     /// Synthetic checkpoints cost no fuel. Taken loop backedges are checked even without them.
     /// Completion and traps take precedence over suspension after their instruction executes.
     /// A synchronous host callback finishes before suspension at its call boundary.
@@ -210,12 +210,12 @@ impl<P: IntoWasmValues, R: FromWasmValues> FunctionTyped<P, R> {
             let mut store = store.enter_execution()?;
             store.call_stack.clear();
             store.value_stack.clear();
-            store.push_typed_values::<false>(type_addr, params.into_wasm_values(), StackBase::default())?;
+            store.push_call_values::<false, false>(type_addr, params.into_wasm_values(), StackBase::default())?;
             let locals_base = store
                 .value_stack
                 .enter_locals(&wasm_params, &wasm_locals, &wasm_max_stack)
                 .inspect_err(|_| store.value_stack.clear())?;
-            let callframe = CallFrame::new(self.func.addr(), locals_base, wasm_locals);
+            let callframe = CallFrame::new(self.func.addr(), locals_base);
             ExecState::Running { callframe, root_func_addr: self.func.addr() }
         };
         let execution = ExecutionInner { store, state };

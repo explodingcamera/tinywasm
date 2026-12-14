@@ -11,9 +11,11 @@ mod sock;
 #[path = "sock_windows.rs"]
 mod sock;
 
-use tinywasm::{HostFunction, Imports};
+use tinywasm::{FuncContext, HostFunction, Imports};
 
-use super::abi::Errno;
+use super::abi::{Errno, SUCCESS};
+use super::ctx::{Descriptor, state_mut};
+use super::memory::GuestMemory;
 
 const MODULE: &str = "wasi_snapshot_preview1";
 
@@ -102,4 +104,18 @@ fn register_import<P>(
             }
         }),
     );
+}
+
+fn return_descriptor(
+    ctx: &mut FuncContext<'_>,
+    memory: GuestMemory,
+    result_ptr: i32,
+    descriptor: Descriptor,
+) -> WasiResult<Errno> {
+    let fd = state_mut(ctx)?.insert_descriptor(descriptor)?;
+    if let Err(errno) = memory.write(ctx.store_mut(), result_ptr, &fd.to_le_bytes()) {
+        state_mut(ctx)?.descriptors[fd as usize] = None;
+        return Ok(errno);
+    }
+    Ok(SUCCESS)
 }

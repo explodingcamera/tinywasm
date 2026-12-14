@@ -5,19 +5,20 @@
 ))]
 #![warn(missing_docs, rust_2018_idioms, unreachable_pub)]
 #![forbid(unsafe_code)]
-//! See [`tinywasm`](https://docs.rs/tinywasm) for documentation.
+//! Parse WebAssembly binaries into [TinyWasm](https://docs.rs/tinywasm) bytecode.
+//!
+//! Use [`parse_bytes`] for the default settings or create a [`Parser`] with
+//! [`ParserOptions`] to configure validation, resource limits, and optimization.
 
 extern crate alloc;
 
 #[cfg(feature = "std")]
 extern crate std;
 
-// log for logging (optional).
 #[cfg(feature = "log")]
 #[allow(clippy::single_component_path_imports, unused_imports)]
 use log;
 
-// noop fallback if logging is disabled.
 #[cfg(not(feature = "log"))]
 #[allow(unused_imports, unused_macros)]
 pub(crate) mod log {
@@ -29,23 +30,15 @@ pub(crate) mod log {
     pub(crate) use info;
 }
 
-mod conversion;
-mod emitter;
+mod compiler;
 mod error;
 mod limits;
-mod macros;
 mod module;
-mod selection;
-mod validation;
-mod visit;
-
-#[cfg(parallel_parser)]
-mod parallel;
+mod types;
 
 pub use error::*;
 pub use limits::{ParseLimitKind, ParseLimits};
-use module::ModuleReader;
-use validation::Validator;
+use module::{ModuleBuilder, Validator};
 
 #[cfg(feature = "validate")]
 use wasmparser::WasmFeatures;
@@ -65,7 +58,7 @@ pub struct ParserOptions {
     /// a module that violates runtime assumptions.
     pub validation: bool,
 
-    /// Whether to enable some of the optimizations during lowering, such as bounded instruction selection.
+    /// Whether to apply optional bytecode optimizations.
     pub optimize: bool,
 
     /// Whether to deduplicate immutable function operands while parsing.
@@ -73,7 +66,8 @@ pub struct ParserOptions {
 
     /// Target number of emitted guest instructions between synthetic execution checkpoints.
     ///
-    /// Defaults to 1,024. The pending fusion window can add up to three instructions per interval.
+    /// Defaults to 1,024. Lowering can add instructions for accumulator spills and reloads
+    /// before inserting the next checkpoint.
     /// Larger intervals reduce checkpoint overhead but allow longer straight-line execution before
     /// a resumable invocation checks its budget. Taken control-flow boundaries are checked separately.
     pub checkpoint_interval: core::num::NonZeroUsize,
@@ -129,13 +123,13 @@ impl ParserOptions {
         self.validation
     }
 
-    /// Enable or disable some of the optimizations during lowering, such as bounded instruction selection.
+    /// Enable or disable optional bytecode optimizations.
     pub const fn with_optimize(mut self, enabled: bool) -> Self {
         self.optimize = enabled;
         self
     }
 
-    /// Returns whether some of the optimizations during lowering, such as bounded instruction selection, are enabled.
+    /// Returns whether optional bytecode optimizations are enabled.
     pub const fn optimize(&self) -> bool {
         self.optimize
     }
@@ -207,7 +201,7 @@ impl Parser {
         Self { options }
     }
 
-    /// Read back parser options.
+    /// Returns the parser options.
     pub const fn options(&self) -> &ParserOptions {
         &self.options
     }
@@ -244,11 +238,8 @@ impl Parser {
             // Leave room for one byte beyond the limit to distinguish EOF.
             increment = increment.min(remaining.saturating_add(1));
         }
-        let new_len =
-            len.checked_add(increment).ok_or_else(|| ParseError::Other("stream buffer is too large".into()))?;
-        buffer
-            .try_reserve(increment)
-            .map_err(|e| ParseError::Other(alloc::format!("Error reserving stream buffer: {e}")))?;
+        let new_len = len.checked_add(increment).ok_or(ParseError::Other("stream buffer is too large"))?;
+        buffer.try_reserve(increment).map_err(|_| ParseError::Other("could not reserve stream buffer"))?;
         buffer.resize(new_len, 0);
         let read_bytes = loop {
             match stream.read(&mut buffer[len..]) {
@@ -256,13 +247,12 @@ impl Parser {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     buffer.truncate(len);
-                    return Err(ParseError::Other(alloc::format!("Error reading from stream: {e}")));
+                    return Err(ParseError::Io(e));
                 }
             }
         };
         buffer.truncate(len + read_bytes);
-        let next_total =
-            total_read.checked_add(read_bytes).ok_or_else(|| ParseError::Other("stream byte count overflow".into()))?;
+        let next_total = total_read.checked_add(read_bytes).ok_or(ParseError::Other("stream byte count overflow"))?;
         self.options.limits.check(ParseLimitKind::ModuleBytes, next_total)?;
         *total_read = next_total;
         Ok(read_bytes)
@@ -273,33 +263,28 @@ impl Parser {
         let wasm = wasm.as_ref();
         self.options.limits.check(ParseLimitKind::ModuleBytes, wasm.len())?;
         let mut validator = self.validator();
-        let mut reader = ModuleReader::default();
+        let mut module = ModuleBuilder::default();
 
         for payload in wasmparser::Parser::new(0).parse_all(wasm) {
             match payload? {
                 wasmparser::Payload::CodeSectionStart { count, unchecked_range: range, size } => {
-                    reader.begin_code_section(count, range, size, validator.as_mut(), &self.options)?;
+                    module.begin_code_section(count, range, size, validator.as_mut(), &self.options)?;
                 }
                 wasmparser::Payload::CodeSectionEntry(function) => {
-                    reader.process_borrowed_code_section_entry(function, validator.as_mut(), &self.options)?;
+                    module.add_borrowed_function(function, validator.as_mut(), &self.options)?;
                 }
-                payload => reader.process_payload(payload, validator.as_mut(), &self.options)?,
+                payload => module.add_payload(payload, validator.as_mut(), &self.options)?,
             }
         }
 
-        if !reader.end_reached {
-            return Err(ParseError::EndNotReached);
-        }
-
-        reader.process_pending_functions(&self.options)?;
-        reader.into_module()
+        module.compile_pending_functions(&self.options)?;
+        module.finish()
     }
 
     #[cfg(feature = "std")]
     /// Parse a [`Module`] from a file. Requires `std` feature.
-    pub fn parse_module_file(&self, path: impl AsRef<crate::std::path::Path> + Clone) -> Result<Module> {
-        let file = crate::std::fs::File::open(&path)
-            .map_err(|e| ParseError::Other(alloc::format!("Error opening file {:?}: {}", path.as_ref(), e)))?;
+    pub fn parse_module_file(&self, path: impl AsRef<crate::std::path::Path>) -> Result<Module> {
+        let file = crate::std::fs::File::open(path).map_err(ParseError::Io)?;
         self.parse_module_stream(&mut crate::std::io::BufReader::new(file))
     }
 
@@ -307,7 +292,9 @@ impl Parser {
     /// Parse a [`Module`] from a stream. Requires `std` feature.
     pub fn parse_module_stream(&self, mut stream: impl std::io::Read) -> Result<Module> {
         let mut validator = self.validator();
-        let mut reader = ModuleReader::default();
+        #[cfg(parallel_parser)]
+        let code_section = core::cell::OnceCell::new();
+        let mut module = ModuleBuilder::default();
         let mut buffer = alloc::vec::Vec::new();
         let mut parser = wasmparser::Parser::new(0);
         let mut eof = false;
@@ -332,7 +319,7 @@ impl Parser {
                     match payload {
                         wasmparser::Payload::CodeSectionStart { count, unchecked_range: range, size } => {
                             let defer =
-                                reader.begin_code_section(count, range, size, validator.as_mut(), &self.options)?;
+                                module.begin_code_section(count, range, size, validator.as_mut(), &self.options)?;
 
                             #[cfg(parallel_parser)]
                             if defer {
@@ -343,10 +330,10 @@ impl Parser {
                             let _ = defer;
                         }
                         wasmparser::Payload::CodeSectionEntry(function) => {
-                            reader.process_inline_code_section_entry(function, validator.as_mut(), &self.options)?;
+                            module.compile_function(function, validator.as_mut(), &self.options)?;
                         }
                         payload => {
-                            reader.process_payload(payload, validator.as_mut(), &self.options)?;
+                            module.add_payload(payload, validator.as_mut(), &self.options)?;
                         }
                     }
                     buffer_offset += consumed;
@@ -357,25 +344,25 @@ impl Parser {
                             let remaining = section_size - (buffer.len() - buffer_offset);
                             let read_bytes = self.read_more(&mut stream, &mut buffer, remaining, &mut total_read)?;
                             if read_bytes == 0 {
-                                return Err(ParseError::ParseError {
-                                    message: "unexpected end-of-file".into(),
+                                return Err(ParseError::UnexpectedEnd {
                                     offset: parser.offset() + (buffer.len() - buffer_offset) as u64,
                                 });
                             }
                         }
 
                         let section_end = buffer_offset + section_size;
-                        let section_bytes =
-                            tinywasm_types::Shared::<[u8]>::from(buffer[buffer_offset..section_end].to_vec());
-                        reader.queue_owned_code_section(count, parser.offset(), section_bytes, validator.as_mut())?;
+                        // Keep the single code section alive while the read buffer is reused.
+                        let section_bytes = code_section
+                            .get_or_init(|| alloc::boxed::Box::<[u8]>::from(&buffer[buffer_offset..section_end]));
+                        module.queue_code_section(count, parser.offset(), section_bytes, validator.as_mut())?;
                         parser.skip_section();
                         buffer_offset = section_end;
                         continue;
                     }
 
-                    if reader.end_reached {
+                    if module.end_reached {
                         if buffer_offset != buffer.len() {
-                            return Err(ParseError::Other("trailing bytes after end of module".into()));
+                            return Err(ParseError::TrailingBytes { offset: parser.offset() });
                         }
 
                         if !eof {
@@ -383,26 +370,18 @@ impl Parser {
                             eof = read_bytes == 0;
 
                             if !eof {
-                                return Err(ParseError::Other("trailing bytes after end of module".into()));
+                                return Err(ParseError::TrailingBytes { offset: parser.offset() });
                             }
                         }
                     }
 
-                    if reader.end_reached || eof {
-                        reader.process_pending_functions(&self.options)?;
-                        return reader.into_module();
+                    if module.end_reached || eof {
+                        module.compile_pending_functions(&self.options)?;
+                        return module.finish();
                     }
                 }
             };
         }
-    }
-}
-
-impl TryFrom<ModuleReader<'_>> for Module {
-    type Error = ParseError;
-
-    fn try_from(reader: ModuleReader<'_>) -> Result<Self> {
-        reader.into_module()
     }
 }
 

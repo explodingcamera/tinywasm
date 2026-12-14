@@ -1,9 +1,9 @@
-# `tinywasm-types`
+# <b>`tinywasm-types`</b>
 
-This crate contains the shared module, instruction, value, and archive types used by [`tinywasm`](https://crates.io/crates/tinywasm) and [`tinywasm-parser`](https://crates.io/crates/tinywasm-parser).
+`tinywasm-types` defines the modules, instructions, and values shared by [`tinywasm`](https://crates.io/crates/tinywasm) and [`tinywasm-parser`](https://crates.io/crates/tinywasm-parser).
 
-Most users should depend on `tinywasm` directly. This crate is useful when you need to work with parsed modules, serialized `twasm` archives, or shared type definitions without pulling in the runtime.
+If you embed the interpreter, use the types re-exported by `tinywasm`. Depend on `tinywasm-types` directly to work with parsed modules or `.twasm` archives without the runtime.
 
 ## API stability
 
-`tinywasm-types` is semver-exempt and may make breaking API changes in any release. Types re-exported by `tinywasm` remain covered by `tinywasm`'s compatibility policy when used through that crate.
+The `tinywasm-types` API can change in any release. When you use these types through `tinywasm`, its compatibility policy applies.

@@ -8,6 +8,16 @@ use cap_std::fs::Metadata;
 #[derive(Clone, Copy)]
 pub(super) struct Errno(u16);
 
+impl Errno {
+    /// Converts the result of an operation into its guest status code.
+    pub(super) fn from_result(result: Result<(), impl Into<Self>>) -> Self {
+        match result {
+            Ok(()) => SUCCESS,
+            Err(error) => error.into(),
+        }
+    }
+}
+
 impl From<Errno> for i32 {
     fn from(errno: Errno) -> Self {
         i32::from(errno.0)
@@ -143,35 +153,37 @@ pub(super) const FSTFLAG_MTIM: u16 = 4;
 pub(super) const FSTFLAG_MTIM_NOW: u16 = 8;
 pub(super) const FSTFLAGS_ALL: u16 = 15;
 
-pub(super) fn io_errno(error: &io::Error) -> Errno {
-    use io::ErrorKind;
-    match error.kind() {
-        ErrorKind::NotFound => NOENT,
-        ErrorKind::PermissionDenied => ACCESS,
-        ErrorKind::AddrInUse => ADDRINUSE,
-        ErrorKind::AddrNotAvailable => ADDRNOTAVAIL,
-        ErrorKind::AlreadyExists => EXIST,
-        ErrorKind::ConnectionAborted => CONNABORTED,
-        ErrorKind::ConnectionRefused => CONNREFUSED,
-        ErrorKind::ConnectionReset => CONNRESET,
-        ErrorKind::InvalidInput | ErrorKind::InvalidData => INVAL,
-        ErrorKind::WouldBlock => AGAIN,
-        ErrorKind::WriteZero | ErrorKind::UnexpectedEof => IO,
-        ErrorKind::BrokenPipe => PIPE,
-        ErrorKind::StorageFull => NOSPC,
-        ErrorKind::NotADirectory => NOTDIR,
-        ErrorKind::NotConnected => NOTCONN,
-        ErrorKind::IsADirectory => ISDIR,
-        ErrorKind::DirectoryNotEmpty => NOTEMPTY,
-        ErrorKind::FileTooLarge => FBIG,
-        ErrorKind::CrossesDevices => XDEV,
-        ErrorKind::Interrupted => INTR,
-        ErrorKind::OutOfMemory => NOMEM,
-        ErrorKind::ReadOnlyFilesystem => ROFS,
-        ErrorKind::TooManyLinks => MLINK,
-        ErrorKind::TimedOut => TIMEDOUT,
-        ErrorKind::Unsupported => NOTSUP,
-        _ => platform_io_errno(error),
+impl From<io::Error> for Errno {
+    fn from(error: io::Error) -> Self {
+        use io::ErrorKind;
+        match error.kind() {
+            ErrorKind::NotFound => NOENT,
+            ErrorKind::PermissionDenied => ACCESS,
+            ErrorKind::AddrInUse => ADDRINUSE,
+            ErrorKind::AddrNotAvailable => ADDRNOTAVAIL,
+            ErrorKind::AlreadyExists => EXIST,
+            ErrorKind::ConnectionAborted => CONNABORTED,
+            ErrorKind::ConnectionRefused => CONNREFUSED,
+            ErrorKind::ConnectionReset => CONNRESET,
+            ErrorKind::InvalidInput | ErrorKind::InvalidData => INVAL,
+            ErrorKind::WouldBlock => AGAIN,
+            ErrorKind::WriteZero | ErrorKind::UnexpectedEof => IO,
+            ErrorKind::BrokenPipe => PIPE,
+            ErrorKind::StorageFull => NOSPC,
+            ErrorKind::NotADirectory => NOTDIR,
+            ErrorKind::NotConnected => NOTCONN,
+            ErrorKind::IsADirectory => ISDIR,
+            ErrorKind::DirectoryNotEmpty => NOTEMPTY,
+            ErrorKind::FileTooLarge => FBIG,
+            ErrorKind::CrossesDevices => XDEV,
+            ErrorKind::Interrupted => INTR,
+            ErrorKind::OutOfMemory => NOMEM,
+            ErrorKind::ReadOnlyFilesystem => ROFS,
+            ErrorKind::TooManyLinks => MLINK,
+            ErrorKind::TimedOut => TIMEDOUT,
+            ErrorKind::Unsupported => NOTSUP,
+            _ => platform_io_errno(&error),
+        }
     }
 }
 
@@ -204,13 +216,20 @@ impl From<rustix::io::Errno> for Errno {
             E::NOSYS | E::NOTSUP => NOTSUP,
             E::XDEV => XDEV,
             E::LOOP => LOOP,
-            _ => io_errno(&io::Error::from(error)),
+            _ => Self::from(io::Error::from(error)),
         }
     }
 }
 
-pub(super) fn path_errno(error: &io::Error) -> Errno {
-    if error.kind() == io::ErrorKind::PermissionDenied { NOTCAPABLE } else { io_errno(error) }
+pub(super) fn path_errno(error: io::Error) -> Errno {
+    if error.kind() == io::ErrorKind::PermissionDenied { NOTCAPABLE } else { Errno::from(error) }
+}
+
+/// Rejects unknown flags and conflicting requests for the same timestamp.
+pub(super) fn valid_timestamp_flags(flags: u32) -> bool {
+    let access = u32::from(FSTFLAG_ATIM | FSTFLAG_ATIM_NOW);
+    let modification = u32::from(FSTFLAG_MTIM | FSTFLAG_MTIM_NOW);
+    flags <= FSTFLAGS_ALL.into() && flags & access != access && flags & modification != modification
 }
 
 pub(super) fn file_type(metadata: &Metadata) -> u8 {

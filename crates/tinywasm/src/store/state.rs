@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 
 use super::*;
+use crate::UnwrapExt;
 use crate::engine::Config;
 use crate::interpreter::{InternalValue, Value32, Value64, Value128};
-use crate::store::memory::memory_oob;
 
 /// Global state that can be manipulated by WebAssembly programs
 ///
@@ -25,80 +25,139 @@ pub(crate) struct State {
     pub(crate) roots: gc::Roots,
 }
 
-// Dispatch once per operation, keeping ordinary memory on the direct-access path.
-// A shared memory runs the body out of line, under its lock, so the handlers of
-// ordinary memory accesses contain no lock/unlock calls and spill no registers for them.
-// Atomic operations, whose memory is usually shared, keep the lock inline with
-// `with_memory!(@lock_inline ...)`.
-macro_rules! with_memory {
-    (@lock_inline $state:expr, $addr:expr, |$memory:ident, $kind:ident| $body:block) => {{
-        let state = &mut $state;
-        let addr = $addr;
-        #[cfg(feature = "std")]
-        let mut guard;
-        #[cfg(feature = "std")]
-        let (kind, bytes) = if addr & $crate::store::SHARED_MEM_BIT != 0 {
-            guard = state.shared_memories[(addr & !$crate::store::SHARED_MEM_BIT) as usize].lock();
-            (guard.kind, &mut *guard.inner)
-        } else {
-            let ordinary = &mut state.memories[addr as usize];
-            (ordinary.kind, &mut ordinary.inner)
-        };
-        #[cfg(not(feature = "std"))]
-        let (kind, bytes) = {
-            let ordinary = state.get_mem_mut(addr);
-            (ordinary.kind, &mut ordinary.inner)
-        };
-        #[allow(unused_variables)]
-        let $kind = kind;
-        let $memory = bytes;
-        $body
-    }};
-    ($state:expr, $addr:expr, |$memory:ident, $kind:ident| $body:block) => {{
-        let state = &mut $state;
-        let addr = $addr;
-        #[cfg(feature = "std")]
-        let result = if addr & $crate::store::SHARED_MEM_BIT != 0 {
-            $crate::store::with_shared_memory(state, addr, |$memory, kind| {
-                #[allow(unused_variables)]
-                let $kind = kind;
-                $body
-            })
-        } else {
-            let ordinary = &mut state.memories[addr as usize];
-            #[allow(unused_variables)]
-            let $kind = ordinary.kind;
-            let $memory = &mut ordinary.inner;
-            $body
-        };
-        #[cfg(not(feature = "std"))]
-        let result = {
-            let ordinary = state.get_mem_mut(addr);
-            #[allow(unused_variables)]
-            let $kind = ordinary.kind;
-            let $memory = &mut ordinary.inner;
-            $body
-        };
-        result
-    }};
-}
-pub(crate) use with_memory;
-
-/// Runs `body` on a shared memory's bytes while holding its lock.
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-pub(crate) fn with_shared_memory<R>(
-    state: &mut State,
-    addr: MemAddr,
-    body: impl FnOnce(&mut super::memory::MemoryStorage, MemoryType) -> R,
-) -> R {
-    let mut guard = state.shared_memories[(addr & !SHARED_MEM_BIT) as usize].lock();
-    let kind = guard.kind;
-    body(&mut guard.inner, kind)
-}
-
 impl State {
+    /// Allocates a memory and returns its store address.
+    pub(crate) fn new_memory(&mut self, ty: MemoryType, limiter: Option<&dyn ResourceLimiter>) -> Result<MemAddr> {
+        let instance = cold_err!(MemoryInstance::new(ty, limiter))?;
+        #[cfg(feature = "std")]
+        if ty.shared() {
+            return self.add_shared_memory(MemoryShared::from_instance(instance));
+        }
+        let addr =
+            MemAddr::try_from(self.memories.len()).map_err(|_| Error::UnsupportedFeature("too many memories"))?;
+        if addr >= SHARED_MEM_BIT {
+            return Err(Error::UnsupportedFeature("too many memories"));
+        }
+        self.memories.push(instance);
+        Ok(addr)
+    }
+
+    /// Adds a store slot for a shared memory. Slots may share a backing.
+    #[cfg(feature = "std")]
+    pub(crate) fn add_shared_memory(&mut self, memory: MemoryShared) -> Result<MemAddr> {
+        let addr = MemAddr::try_from(self.shared_memories.len())
+            .map_err(|_| Error::UnsupportedFeature("too many shared memories"))?;
+        if addr >= SHARED_MEM_BIT - 1 {
+            return Err(Error::UnsupportedFeature("too many shared memories"));
+        }
+        self.shared_memories.push(memory);
+        Ok(addr | SHARED_MEM_BIT)
+    }
+
+    /// Gets the shared backing for a tagged store address.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn get_shared_mem(&self, addr: MemAddr) -> &MemoryShared {
+        debug_assert_ne!(addr & SHARED_MEM_BIT, 0);
+        &self.shared_memories[(addr & !SHARED_MEM_BIT) as usize]
+    }
+
+    /// Accesses memory bytes. Shared memories take the lock in an out-of-line call.
+    #[inline(always)]
+    pub(crate) fn with_memory<R>(
+        &mut self,
+        addr: MemAddr,
+        body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R,
+    ) -> R {
+        #[cfg(feature = "std")]
+        if addr & SHARED_MEM_BIT != 0 {
+            return self.with_shared_memory(addr, body);
+        }
+        let memory = self.get_mem_mut(addr);
+        body(&mut memory.inner, memory.kind)
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    fn with_shared_memory<R>(&self, addr: MemAddr, body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R) -> R {
+        let mut guard = self.get_shared_mem(addr).lock();
+        let kind = guard.kind;
+        body(&mut guard.inner, kind)
+    }
+
+    /// Loads a fixed-width value at a guest base plus offset.
+    #[inline(always)]
+    pub(crate) fn load_memory<T: MemValue<N>, const N: usize>(
+        &mut self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+    ) -> Result<T, Trap> {
+        self.with_memory_at(addr, base, offset, |bytes| T::from_mem_bytes(*bytes))
+    }
+
+    /// Stores a fixed-width value at a guest base plus offset.
+    #[inline(always)]
+    pub(crate) fn store_memory<T: MemValue<N>, const N: usize>(
+        &mut self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+        value: T,
+    ) -> Result<(), Trap> {
+        self.with_memory_at(addr, base, offset, move |bytes| *bytes = value.to_mem_bytes())
+    }
+
+    /// Accesses a fixed-width memory operand without capturing its address in the callback.
+    #[inline(always)]
+    pub(crate) fn with_memory_at<const N: usize, R>(
+        &mut self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+        access: impl FnOnce(&mut [u8; N]) -> R,
+    ) -> Result<R, Trap> {
+        #[cfg(feature = "std")]
+        if addr & SHARED_MEM_BIT != 0 {
+            return self.with_shared_memory_at(addr, base, offset, access);
+        }
+        let bytes = self.get_mem_mut(addr).inner.read_fixed_at_offset_mut::<N>(base, offset)?;
+        Ok(access(bytes))
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    fn with_shared_memory_at<const N: usize, R>(
+        &self,
+        addr: MemAddr,
+        base: usize,
+        offset: u64,
+        access: impl FnOnce(&mut [u8; N]) -> R,
+    ) -> Result<R, Trap> {
+        let mut guard = self.get_shared_mem(addr).lock();
+        let bytes = guard.inner.read_fixed_at_offset_mut::<N>(base, offset)?;
+        Ok(access(bytes))
+    }
+
+    /// Accesses memory for an atomic instruction with the shared lock inlined.
+    #[inline(always)]
+    pub(crate) fn with_atomic_memory<R>(
+        &mut self,
+        addr: MemAddr,
+        body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R,
+    ) -> R {
+        #[cfg(feature = "std")]
+        if addr & SHARED_MEM_BIT != 0 {
+            let mut guard = self.get_shared_mem(addr).lock();
+            let kind = guard.kind;
+            return body(&mut guard.inner, kind);
+        }
+        let memory = self.get_mem_mut(addr);
+        body(&mut memory.inner, memory.kind)
+    }
+
     /// Returns the immutable memory type without taking a shared-memory lock.
     pub(crate) fn memory_type(&self, addr: MemAddr) -> MemoryType {
         #[cfg(feature = "std")]
@@ -155,27 +214,28 @@ impl State {
                     .same_instance(&self.shared_memories[(src_addr & !SHARED_MEM_BIT) as usize]));
 
         if same_memory {
-            return with_memory!(*self, dst_addr, |memory, kind| {
-                memory.copy_within(dst, src, size).ok_or_else(|| memory_oob(dst, size, memory.len()))
-            });
+            return self.with_memory(dst_addr, |memory, _| memory.copy_within(dst, src, size));
         }
 
         // Never hold two backing locks, since another store may copy in the opposite direction.
         // Growth cannot invalidate these ranges. Check both before changing the destination.
-        with_memory!(*self, src_addr, |source, kind| {
+        self.with_memory(src_addr, |source, _| {
             source.checked_range(src, size).ok_or_else(|| memory_oob(src, size, source.len()))
         })?;
-        with_memory!(*self, dst_addr, |destination, kind| {
+        self.with_memory(dst_addr, |destination, _| {
             destination.checked_range(dst, size).ok_or_else(|| memory_oob(dst, size, destination.len()))
         })?;
         let mut bytes = [0u8; 4096];
         for offset in (0..size).step_by(bytes.len()) {
             let chunk = bytes.len().min(size - offset);
-            with_memory!(*self, src_addr, |source, kind| {
-                source.read_exact(src + offset, &mut bytes[..chunk]).expect("source range checked before copy");
+            let buffer = &mut bytes[..chunk];
+            self.with_memory(src_addr, |source, _| {
+                source.read_exact(src + offset, buffer).expect_unreachable("source range checked before copy");
             });
-            with_memory!(*self, dst_addr, |destination, kind| {
-                destination.write_all(dst + offset, &bytes[..chunk]).expect("destination range checked before copy");
+            self.with_memory(dst_addr, |destination, _| {
+                destination
+                    .write_all(dst + offset, &bytes[..chunk])
+                    .expect_unreachable("destination range checked before copy");
             });
         }
         Ok(())
@@ -229,28 +289,7 @@ impl State {
         if let Some(type_addr) = ty.type_index() {
             return matches!(types[type_addr as usize].composite, CompositeType::Struct(_) | CompositeType::Array(_));
         }
-        matches!(
-            ty.abstract_heap_type(),
-            Some(
-                AbstractHeapType::Any
-                    | AbstractHeapType::Eq
-                    | AbstractHeapType::Struct
-                    | AbstractHeapType::Array
-                    | AbstractHeapType::Extern
-                    | AbstractHeapType::Exn
-            )
-        )
-    }
-
-    #[inline]
-    pub(crate) fn gc_type_has_references(&self, type_addr: TypeAddr) -> bool {
-        match &self.get_type(type_addr).composite {
-            CompositeType::Struct(ty) => {
-                ty.fields.iter().any(|field| matches!(field.storage, StorageType::Value(WasmType::Ref(_))))
-            }
-            CompositeType::Array(ty) => matches!(ty.field.storage, StorageType::Value(WasmType::Ref(_))),
-            CompositeType::Func(_) => unreachable!("GC object type is not a function"),
-        }
+        ty.abstract_heap_type().is_some_and(AbstractHeapType::may_reference_gc_object)
     }
 
     /// Allocates an object, collecting from all runtime roots when needed.
@@ -260,14 +299,8 @@ impl State {
         values: Vec<RuntimeValue>,
         additional_roots: impl IntoIterator<Item = ValueRef>,
     ) -> Result<ValueRef, Trap> {
-        let trace_references = self.gc_type_has_references(type_addr);
-        if self.gc.should_collect(values.len(), trace_references) {
-            let roots = additional_roots.into_iter().chain(values.iter().filter_map(|value| match value {
-                RuntimeValue::ValueRef(value) => Some(*value),
-                _ => None,
-            }));
-            cold_err!(self.collect_gc(roots)).map_err(|_| Trap::OutOfMemory)?;
-        }
+        let trace_references = self.get_type(type_addr).composite.has_reference_fields();
+        self.collect_for_allocation(&values, trace_references, additional_roots)?;
         self.gc.alloc(type_addr, values, trace_references)
     }
 
@@ -278,27 +311,35 @@ impl State {
         payload: Vec<RuntimeValue>,
         additional_roots: impl IntoIterator<Item = ValueRef>,
     ) -> Result<ValueRef, Trap> {
-        let type_addr = self.get_tag(tag_addr).type_addr;
-        let mut trace_fields = Vec::new();
-        trace_fields.try_reserve_exact(payload.len()).map_err(|_| Trap::OutOfMemory)?;
-        trace_fields.extend(
-            self.get_canonical_func_type(type_addr)
-                .params()
-                .iter()
-                .map(|ty| Self::type_may_contain_gc_in(&self.canonical_types, ty)),
-        );
-        if self.gc.should_collect(payload.len(), true) {
-            let roots = additional_roots.into_iter().chain(payload.iter().filter_map(|value| match value {
-                RuntimeValue::ValueRef(value) => Some(*value),
-                _ => None,
-            }));
+        self.collect_for_allocation(&payload, true, additional_roots)?;
+        let params = self.canonical_types[self.tags[tag_addr as usize].type_addr as usize]
+            .as_func()
+            .expect("validated tag signature")
+            .params();
+        self.gc.alloc_exception(tag_addr, payload, |index| {
+            Self::type_may_contain_gc_in(&self.canonical_types, &params[index])
+        })
+    }
+
+    fn collect_for_allocation(
+        &mut self,
+        values: &[RuntimeValue],
+        trace_references: bool,
+        additional_roots: impl IntoIterator<Item = ValueRef>,
+    ) -> Result<(), Trap> {
+        if self.gc.should_collect(values.len(), trace_references) {
+            let roots = additional_roots.into_iter().chain(values.iter().filter_map(RuntimeValue::as_reference));
             cold_err!(self.collect_gc(roots)).map_err(|_| Trap::OutOfMemory)?;
         }
-        self.gc.alloc_exception(tag_addr, payload, &trace_fields)
+        Ok(())
     }
 
     /// Resolves a non-null object of the expected canonical type.
-    pub(crate) fn gc_object(&self, reference: ValueRef, expected_type: TypeAddr) -> Result<gc::Handle, Trap> {
+    pub(crate) fn gc_object(
+        &self,
+        reference: ValueRef,
+        expected_type: TypeAddr,
+    ) -> Result<(gc::Handle, &gc::GcObject), Trap> {
         if reference.is_null() {
             return Err(if self.get_type(expected_type).as_array().is_some() {
                 Trap::NullArrayReference
@@ -306,14 +347,11 @@ impl State {
                 Trap::NullStructReference
             });
         }
-        let object = self.gc.get(reference).ok_or(Trap::Other("invalid GC reference"))?;
-        let gc::GcObjectKind::Composite(type_addr) = object.kind else {
-            return Err(Trap::Other("GC reference is not a struct or array"));
-        };
-        if !self.type_addr_is_subtype(type_addr, expected_type) {
-            return Err(Trap::Other("GC reference type mismatch"));
+        let (handle, object) = self.gc.resolve(reference).ok_or(Trap::InvalidReference)?;
+        if !self.type_addr_is_subtype(object.composite_type()?, expected_type) {
+            return Err(Trap::InvalidReference);
         }
-        self.gc.handle(reference).ok_or(Trap::Other("invalid GC reference"))
+        Ok((handle, object))
     }
 
     /// Returns whether one canonical type is a subtype of another.
@@ -409,7 +447,7 @@ impl State {
             return self.ref_type_is_subtype(RefType::new_concrete(false, type_addr), expected);
         }
         if expected.abstract_heap_type() == Some(AbstractHeapType::Exn) {
-            return matches!(self.gc.get(value).map(|object| object.kind), Some(gc::GcObjectKind::Exception(_)));
+            return self.gc.get(value).is_some_and(|object| object.exception_tag().is_ok());
         }
         if value.is_i31() {
             return self.ref_type_is_subtype(RefType::new_abstract(false, AbstractHeapType::I31), expected);
@@ -419,7 +457,7 @@ impl State {
         }
 
         let Some(object) = self.gc.get(value) else { return false };
-        let gc::GcObjectKind::Composite(type_addr) = object.kind else { return false };
+        let Ok(type_addr) = object.composite_type() else { return false };
         let actual = RefType::new_concrete(false, type_addr);
         self.ref_type_is_subtype(actual, expected)
     }
@@ -435,10 +473,8 @@ impl State {
     }
 
     #[inline]
-    fn get_disjoint_mut<'a, T>(items: &'a mut [T], addr: Addr, addr2: Addr, kind: &str) -> (&'a mut T, &'a mut T) {
-        let [item_a, item_b] = items
-            .get_disjoint_mut([addr as usize, addr2 as usize])
-            .unwrap_or_else(|_| unreachable!("invalid {kind} addresses: {addr}, {addr2}"));
+    fn get_disjoint_mut<T>(items: &mut [T], addr: Addr, addr2: Addr) -> (&mut T, &mut T) {
+        let [item_a, item_b] = items.get_disjoint_mut([addr as usize, addr2 as usize]).unwrap_invariant();
         (item_a, item_b)
     }
 
@@ -458,14 +494,14 @@ impl State {
     #[inline]
     pub(crate) fn get_mem_mut(&mut self, addr: MemAddr) -> &mut MemoryInstance {
         debug_assert_eq!(addr & SHARED_MEM_BIT, 0);
-        &mut self.memories[addr as usize]
+        self.memories.get_mut(addr as usize).unwrap_invariant()
     }
 
     /// Get the memory at the actual index in the store
     #[inline]
     pub(crate) fn get_mems_mut(&mut self, addr: MemAddr, addr2: MemAddr) -> (&mut MemoryInstance, &mut MemoryInstance) {
         debug_assert_eq!((addr | addr2) & SHARED_MEM_BIT, 0);
-        Self::get_disjoint_mut(&mut self.memories, addr, addr2, "memory")
+        Self::get_disjoint_mut(&mut self.memories, addr, addr2)
     }
 
     /// Get the table at the actual index in the store
@@ -486,7 +522,7 @@ impl State {
         addr: TableAddr,
         addr2: TableAddr,
     ) -> (&mut TableInstance, &mut TableInstance) {
-        Self::get_disjoint_mut(&mut self.tables, addr, addr2, "table")
+        Self::get_disjoint_mut(&mut self.tables, addr, addr2)
     }
 
     /// Get the data at the actual index in the store

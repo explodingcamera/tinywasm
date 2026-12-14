@@ -1,4 +1,4 @@
-# TinyWasm C API
+# <b>`tinywasm-c-api`</b>
 
 Experimental [WebAssembly C API](https://github.com/WebAssembly/wasm-c-api) support for TinyWasm.
 Use `wasm.h` to embed it in C or C++. See [Wasmtime's C API documentation](https://docs.wasmtime.dev/c-api/wasm_8h.html)

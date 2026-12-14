@@ -74,6 +74,15 @@ pub enum CompositeType {
 }
 
 impl CompositeType {
+    /// Returns whether any struct field or array element stores a reference.
+    pub fn has_reference_fields(&self) -> bool {
+        match self {
+            Self::Struct(ty) => ty.fields.iter().any(|field| field.storage.is_reference()),
+            Self::Array(ty) => ty.field.storage.is_reference(),
+            Self::Func(_) => false,
+        }
+    }
+
     #[inline]
     pub const fn as_func(&self) -> Option<&FuncType> {
         match self {
@@ -103,11 +112,17 @@ impl CompositeType {
 ///
 /// See <https://webassembly.github.io/spec/core/syntax/types.html#function-types>
 #[derive(Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
 pub struct FuncType {
     data: Shared<[WasmType]>,
     param_count: u16,
+}
+
+#[cfg(feature = "debug")]
+impl core::fmt::Debug for FuncType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FuncType").field("params", &self.params()).field("results", &self.results()).finish()
+    }
 }
 
 impl FuncType {
@@ -172,6 +187,12 @@ pub enum StorageType {
 }
 
 impl StorageType {
+    /// Returns whether this field stores a reference value.
+    #[inline]
+    pub const fn is_reference(self) -> bool {
+        matches!(self, Self::Value(WasmType::Ref(_)))
+    }
+
     /// Returns the unpacked WebAssembly value type used on the stack.
     pub const fn unpacked(self) -> WasmType {
         match self {

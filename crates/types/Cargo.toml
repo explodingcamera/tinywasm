@@ -7,13 +7,8 @@ description = "Shared runtime, module, and archive types for TinyWasm"
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-keywords.workspace = true
-categories.workspace = true
-
-[dependencies]
-portable-atomic-util = { version = "0.2.8", default-features = false, features = ["alloc"], optional = true }
-postcard = { version = "1.1", default-features = false, features = ["alloc"], optional = true }
-serde = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
+keywords = ["wasm", "webassembly", "bytecode", "archive", "no-std"]
+categories = ["wasm", "encoding", "no-std"]
 
 [features]
 # Optional bounded diagnostic snapshots and original Wasm source offsets.
@@ -31,6 +26,11 @@ std = ["serde?/std"]
 
 # support targets without native atomic CAS
 portable-atomic = ["dep:portable-atomic-util"]
+
+[dependencies]
+portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"], optional = true }
+postcard = { version = "1.2", default-features = false, features = ["alloc"], optional = true }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
 
 [lints]
 workspace = true

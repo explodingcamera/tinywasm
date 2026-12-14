@@ -1,8 +1,6 @@
 mod object;
 mod roots;
 
-use alloc::vec::Vec;
-use core::ops::Range;
 use tinywasm_types::{StorageType, WasmType};
 
 use crate::Trap;
@@ -10,18 +8,16 @@ use crate::interpreter::stack::ValueStack;
 use crate::interpreter::{InternalValue, RuntimeValue, Value128, ValueRef};
 
 pub(crate) use crate::collections::{AllocError, Arena, Handle, Trace};
-pub(crate) use object::{GcHeap, GcObjectKind};
+pub(crate) use object::{GcHeap, GcObject};
 pub(crate) use roots::Roots;
 
 /// Returns the zero value for a GC field or array element.
 pub(crate) fn default_value(storage: StorageType) -> RuntimeValue {
-    match storage {
-        StorageType::I8 | StorageType::I16 | StorageType::Value(WasmType::I32 | WasmType::F32) => {
-            RuntimeValue::Value32(0)
-        }
-        StorageType::Value(WasmType::I64 | WasmType::F64) => RuntimeValue::Value64(0),
-        StorageType::Value(WasmType::V128) => RuntimeValue::Value128(Value128([0; 16])),
-        StorageType::Value(WasmType::Ref(_)) => RuntimeValue::ValueRef(ValueRef::NULL),
+    match storage.unpacked() {
+        WasmType::I32 | WasmType::F32 => RuntimeValue::Value32(0),
+        WasmType::I64 | WasmType::F64 => RuntimeValue::Value64(0),
+        WasmType::V128 => RuntimeValue::Value128(Value128([0; 16])),
+        WasmType::Ref(_) => RuntimeValue::ValueRef(ValueRef::NULL),
     }
 }
 
@@ -52,13 +48,13 @@ pub(crate) fn push_value(stack: &mut ValueStack, value: RuntimeValue, storage: S
     stack.push_reserved(value)
 }
 
-/// Decodes numeric array elements from a data segment.
-pub(crate) fn data_range(
+/// Checks a data segment range and iterates over its numeric elements.
+pub(crate) fn data_values(
     storage: StorageType,
     data: &[u8],
     src: usize,
     len: usize,
-) -> Result<(Range<usize>, usize), Trap> {
+) -> Result<impl ExactSizeIterator<Item = RuntimeValue>, Trap> {
     let width = match storage {
         StorageType::I8 => 1,
         StorageType::I16 => 2,
@@ -69,28 +65,14 @@ pub(crate) fn data_range(
     };
     let Some(end) = len.checked_mul(width).and_then(|bytes| src.checked_add(bytes)).filter(|&end| end <= data.len())
     else {
-        return Err(Trap::MemoryOutOfBounds { offset: src, len: len.saturating_mul(width), max: data.len() });
+        return Err(super::memory::memory_oob(src, len.saturating_mul(width), data.len()));
     };
-    Ok((src..end, width))
-}
-
-/// Decodes numeric array elements from a data segment.
-pub(crate) fn decode_data(
-    storage: StorageType,
-    data: &[u8],
-    src: usize,
-    len: usize,
-) -> Result<Vec<RuntimeValue>, Trap> {
-    let (range, width) = data_range(storage, data, src, len)?;
-    let mut values = Vec::new();
-    cold_err!(values.try_reserve_exact(len)).map_err(|_| Trap::OutOfMemory)?;
-    values.extend(data[range].chunks_exact(width).map(|bytes| match width {
+    Ok(data[src..end].chunks_exact(width).map(move |bytes| match width {
         1 => RuntimeValue::Value32(u32::from(bytes[0])),
         2 => RuntimeValue::Value32(u32::from(u16::from_le_bytes(bytes.try_into().unwrap()))),
         4 => RuntimeValue::Value32(u32::from_le_bytes(bytes.try_into().unwrap())),
         8 => RuntimeValue::Value64(u64::from_le_bytes(bytes.try_into().unwrap())),
         16 => RuntimeValue::Value128(Value128(<[u8; 16]>::try_from(bytes).unwrap())),
-        _ => unreachable!(),
-    }));
-    Ok(values)
+        _ => unreachable!("invalid numeric array element width"),
+    }))
 }

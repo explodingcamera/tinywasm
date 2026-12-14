@@ -1,13 +1,17 @@
-use alloc::{boxed::Box, format};
+use alloc::boxed::Box;
+#[cfg(feature = "guest-debug")]
+use alloc::format;
+use alloc::string::ToString;
 use core::hint::cold_path;
+use core::ops::Range;
 use tinywasm_types::*;
 
 use crate::func::{FromWasmValues, IntoWasmValues, WasmTypes};
 use crate::reference::StoreId;
 use crate::shared::StoreShared;
-use crate::store::MemoryInstance;
 use crate::{
-    Error, Function, FunctionTyped, Global, Imports, Memory, Result, Store, StoreItem, Table, Tag, Trap, WasmValue,
+    Error, Function, FunctionTyped, Global, Imports, Memory, Result, Store, StoreItem, Table, Tag, Trap, UnwrapExt,
+    WasmValue,
 };
 #[cfg(feature = "std")]
 use crate::{MemoryShared, store::SHARED_MEM_BIT};
@@ -59,75 +63,107 @@ struct ModuleInstanceInner {
     store_id: StoreId,
     id: ModuleInstanceId,
     type_addrs: Box<[TypeAddr]>,
-    func_addrs: Box<[FuncAddr]>,
-    table_addrs: Box<[TableAddr]>,
+    func_addrs: ModuleAddresses,
+    table_addrs: ModuleAddresses,
     mem_addrs: Box<[MemAddr]>,
     #[cfg(feature = "std")]
     shared_backings: Box<[(MemAddr, MemoryShared)]>,
     global_addrs: Box<[GlobalAddr]>,
-    tag_addrs: Box<[TagAddr]>,
-    elem_addrs: Box<[ElemAddr]>,
-    data_addrs: Box<[DataAddr]>,
+    tag_addrs: ModuleAddresses,
+    elem_addrs: Range<ElemAddr>,
+    data_addrs: Range<DataAddr>,
     func_start: Option<FuncAddr>,
     exports: Shared<[Export]>,
 }
 
+/// Store addresses for imports and a range for local definitions.
+#[cfg_attr(feature = "debug", derive(Debug))]
+pub(crate) struct ModuleAddresses {
+    imports: Box<[Addr]>,
+    locals: Range<Addr>,
+}
+
+impl ModuleAddresses {
+    /// Looks up a module index. Imports come first.
+    #[inline]
+    pub(crate) fn get(&self, index: Addr) -> Option<Addr> {
+        let imported = self.imports.len();
+        if (index as usize) < imported {
+            return self.imports.get(index as usize).copied();
+        }
+        let ordinal = index - imported as Addr;
+        (ordinal < self.locals.end - self.locals.start).then(|| self.locals.start + ordinal)
+    }
+}
+
 impl ModuleInstance {
+    /// Resolves a module type index to its canonical store address.
     #[inline]
     pub(crate) fn resolve_type_addr(&self, type_addr: TypeAddr) -> TypeAddr {
-        self.0.type_addrs[type_addr as usize]
+        self.0.type_addrs.get(type_addr as usize).copied().unwrap_invariant()
     }
 
-    /// resolve a function address to the global store address
+    /// Resolves a module function index to its store address.
     #[inline]
     pub(crate) fn resolve_func_addr(&self, addr: FuncAddr) -> FuncAddr {
-        self.0.func_addrs[addr as usize]
+        self.0.func_addrs.get(addr).unwrap_invariant()
     }
 
-    /// resolve a table address to the global store address
+    /// Resolves the ordinal of a function defined in this instance's module.
+    #[inline]
+    pub(crate) fn resolve_local_func_addr(&self, ordinal: FuncAddr) -> FuncAddr {
+        self.0.func_addrs.locals.start + ordinal
+    }
+
+    /// Resolves a module table index to its store address.
     #[inline]
     pub(crate) fn resolve_table_addr(&self, addr: TableAddr) -> TableAddr {
-        self.0.table_addrs[addr as usize]
+        self.0.table_addrs.get(addr).unwrap_invariant()
     }
 
-    /// resolve a memory address to the global store address
+    /// Resolves a module memory index to its store address.
     #[inline]
     pub(crate) fn resolve_mem_addr(&self, addr: MemAddr) -> MemAddr {
-        self.0.mem_addrs[addr as usize]
+        self.0.mem_addrs.get(addr as usize).copied().unwrap_invariant()
     }
 
-    /// The resolved store address of the module's first memory, or `MemAddr::MAX` when the module
-    /// has none.
-    ///
-    /// The sentinel is never used in practice: validation guarantees a memory instruction can only
-    /// reference index 0 when the module declares a memory, so any read of the sentinel would trip
-    /// an out-of-bounds panic in the store lookup and surface a bug.
+    /// Returns memory 0's store address, or `MemAddr::MAX` if absent.
+    /// Validated memory instructions never use the absent-memory sentinel.
     #[inline]
     pub(crate) fn mem0_addr(&self) -> MemAddr {
         self.0.mem_addrs.first().copied().unwrap_or(MemAddr::MAX)
     }
 
-    /// resolve a data address to the global store address
+    /// Resolves a module data index to its store address.
     #[inline]
     pub(crate) fn resolve_data_addr(&self, addr: DataAddr) -> DataAddr {
-        self.0.data_addrs[addr as usize]
+        Self::resolve_segment_addr(&self.0.data_addrs, addr)
     }
 
-    /// resolve an element address to the global store address
+    /// Resolves a module element index to its store address.
     #[inline]
     pub(crate) fn resolve_elem_addr(&self, addr: ElemAddr) -> ElemAddr {
-        self.0.elem_addrs[addr as usize]
+        Self::resolve_segment_addr(&self.0.elem_addrs, addr)
     }
 
-    /// resolve a global address to the global store address
+    #[inline]
+    fn resolve_segment_addr(range: &Range<Addr>, addr: Addr) -> Addr {
+        if addr >= range.end - range.start {
+            crate::invariant_violated();
+        }
+        range.start + addr
+    }
+
+    /// Resolves a module global index to its store address.
     #[inline]
     pub(crate) fn resolve_global_addr(&self, addr: GlobalAddr) -> GlobalAddr {
-        self.0.global_addrs[addr as usize]
+        self.0.global_addrs.get(addr as usize).copied().unwrap_invariant()
     }
 
+    /// Resolves a module tag index to its store address.
     #[inline]
     pub(crate) fn resolve_tag_addr(&self, addr: TagAddr) -> TagAddr {
-        self.0.tag_addrs[addr as usize]
+        self.0.tag_addrs.get(addr).unwrap_invariant()
     }
 
     #[inline]
@@ -213,25 +249,32 @@ impl ModuleInstance {
         let imported_funcs = addrs.funcs.len();
         #[cfg(feature = "diagnostics")]
         let debug_first_index = imported_funcs as u32;
-        addrs.funcs.extend(store.init_funcs(
+        let local_funcs = store.init_funcs(
             &module.funcs,
             id,
             #[cfg(feature = "diagnostics")]
             debug_first_index,
             &module.func_type_idxs[imported_funcs..],
             &type_addrs,
-        ));
-        addrs.tags.extend(store.init_tags(&module.tags, &type_addrs));
-        let limiter = store.engine.config().resource_limiter.clone();
+        );
+        let func_addrs = ModuleAddresses { imports: addrs.funcs.into_boxed_slice(), locals: local_funcs };
+        let tag_addrs = ModuleAddresses {
+            imports: addrs.tags.into_boxed_slice(),
+            locals: store.init_tags(&module.tags, &type_addrs),
+        };
         if !module.skip_local_memory_allocation {
-            let memories =
-                store.init_memories(&module.memory_types, |ty| MemoryInstance::new(ty, limiter.as_deref()))?;
-            addrs.memories.extend(memories);
+            let limiter = store.engine.config().resource_limiter.as_deref();
+            for &ty in module.memory_types.iter() {
+                addrs.memories.push(store.state.new_memory(ty, limiter)?);
+            }
         }
 
-        store.init_globals(&mut addrs.globals, &module.globals, &addrs.funcs, &type_addrs)?;
-        addrs.tables.extend(store.init_tables(&module.tables, &addrs.globals, &addrs.funcs, &type_addrs)?);
-        let elem_addrs = store.alloc_elements(&addrs.funcs, &addrs.globals, &module.elements, &type_addrs)?;
+        store.init_globals(&mut addrs.globals, &module.globals, &func_addrs, &type_addrs)?;
+        let table_addrs = ModuleAddresses {
+            imports: addrs.tables.into_boxed_slice(),
+            locals: store.init_tables(&module.tables, &addrs.globals, &func_addrs, &type_addrs)?,
+        };
+        let elem_addrs = store.alloc_elements(&func_addrs, &addrs.globals, &module.elements, &type_addrs)?;
         let data_addrs = store.alloc_data(&module.data);
 
         #[cfg(feature = "std")]
@@ -246,13 +289,13 @@ impl ModuleInstance {
             store_id: store.id(),
             id,
             type_addrs,
-            func_addrs: addrs.funcs.into_boxed_slice(),
-            table_addrs: addrs.tables.into_boxed_slice(),
+            func_addrs,
+            table_addrs,
             mem_addrs: addrs.memories.into_boxed_slice(),
             #[cfg(feature = "std")]
             shared_backings,
             global_addrs: addrs.globals.into_boxed_slice(),
-            tag_addrs: addrs.tags.into_boxed_slice(),
+            tag_addrs,
             elem_addrs,
             data_addrs,
             func_start: module.start_func,
@@ -263,36 +306,38 @@ impl ModuleInstance {
         // Earlier table writes can expose functions even if a later segment traps.
         store.add_instance(instance.clone());
 
-        store.init_elements(
-            &instance.0.table_addrs,
-            &instance.0.func_addrs,
-            &instance.0.global_addrs,
-            &module.elements,
-            &instance.0.type_addrs,
-            &instance.0.elem_addrs,
-        )?;
+        // Segment initialization does not execute guest code or invoke host callbacks.
+        // Successful active data segments can borrow their bytes directly from the module.
+        store
+            .init_elements(
+                &instance.0.table_addrs,
+                &instance.0.func_addrs,
+                &instance.0.global_addrs,
+                &module.elements,
+                &instance.0.type_addrs,
+                instance.0.elem_addrs.start,
+            )
+            .inspect_err(|_| store.retain_pending_active_data(&module.data, instance.0.data_addrs.start))?;
         store.init_data(
             &instance.0.mem_addrs,
             &instance.0.global_addrs,
             &instance.0.func_addrs,
             &module.data,
             &instance.0.type_addrs,
-            &instance.0.data_addrs,
+            instance.0.data_addrs.start,
         )?;
         Ok(instance)
     }
 
-    /// Get a export by name
-    pub(crate) fn export_addr(&self, name: &str) -> Option<ExternVal> {
-        let export = self.0.exports.iter().find(|e| *e.name == *name)?;
+    fn export_value(&self, export: &Export) -> Option<ExternVal> {
         let addr = match export.kind {
-            ExternalKind::Func => self.0.func_addrs.get(export.index as usize)?,
-            ExternalKind::Table => self.0.table_addrs.get(export.index as usize)?,
-            ExternalKind::Memory => self.0.mem_addrs.get(export.index as usize)?,
-            ExternalKind::Global => self.0.global_addrs.get(export.index as usize)?,
-            ExternalKind::Tag => self.0.tag_addrs.get(export.index as usize)?,
-        };
-        Some(ExternVal::new(export.kind, *addr))
+            ExternalKind::Func => self.0.func_addrs.get(export.index),
+            ExternalKind::Table => self.0.table_addrs.get(export.index),
+            ExternalKind::Memory => self.0.mem_addrs.get(export.index as usize).copied(),
+            ExternalKind::Global => self.0.global_addrs.get(export.index as usize).copied(),
+            ExternalKind::Tag => self.0.tag_addrs.get(export.index),
+        }?;
+        Some(ExternVal::new(export.kind, addr))
     }
 
     /// Returns an iterator over all exported extern values for this instance.
@@ -325,14 +370,7 @@ impl ModuleInstance {
     /// ```
     pub fn exports(&self) -> impl Iterator<Item = (&str, ExternItem)> + '_ {
         self.0.exports.iter().map(move |export| {
-            let addr = match export.kind {
-                ExternalKind::Func => self.resolve_func_addr(export.index),
-                ExternalKind::Table => self.resolve_table_addr(export.index),
-                ExternalKind::Memory => self.resolve_mem_addr(export.index),
-                ExternalKind::Global => self.resolve_global_addr(export.index),
-                ExternalKind::Tag => self.resolve_tag_addr(export.index),
-            };
-            let value = ExternVal::new(export.kind, addr);
+            let value = self.export_value(export).unwrap_invariant();
             let item = self.resolve_extern(value).expect("exported extern has a backing");
             (export.name.as_ref(), item)
         })
@@ -340,18 +378,23 @@ impl ModuleInstance {
 
     #[inline]
     fn require_export(&self, name: &str) -> Result<ExternVal> {
-        self.export_addr(name).ok_or_else(|| {
-            cold_path();
-            Error::Other(format!("Export not found: {name}"))
-        })
+        self.0
+            .exports
+            .iter()
+            .find(|export| *export.name == *name)
+            .and_then(|export| self.export_value(export))
+            .ok_or_else(|| {
+                cold_path();
+                Error::ExportNotFound(name.to_string())
+            })
     }
 
     #[inline]
     #[cfg(feature = "guest-debug")]
-    fn index_addr<T: Copy>(slice: &[T], idx: u32, kind: &str) -> Result<T> {
-        slice.get(idx as usize).copied().ok_or_else(|| {
+    fn index_addr(addr: Option<Addr>, idx: u32, kind: &str) -> Result<Addr> {
+        addr.ok_or_else(|| {
             cold_path();
-            Error::Other(format!("{kind} index out of bounds: {idx}"))
+            Error::Other(error_message!("index out of bounds" | "{} index out of bounds: {idx}", kind))
         })
     }
 
@@ -427,7 +470,7 @@ impl ModuleInstance {
     pub fn func_untyped(&self, store: &Store, name: &str) -> Result<Function> {
         self.validate_store(store)?;
         let ExternVal::Func(func_addr) = self.require_export(name)? else {
-            return cold!(Err(Error::Other(format!("Export is not a function: {name}"))));
+            return cold!(Err(Error::InvalidExportType { name: name.into(), expected: "function" }));
         };
 
         Ok(Function { item: StoreItem::new(self.0.store_id, func_addr), module_id: self.id() })
@@ -443,7 +486,7 @@ impl ModuleInstance {
     #[cfg(feature = "guest-debug")]
     pub fn func_by_index(&self, store: &Store, func_index: FuncAddr) -> Result<Function> {
         self.validate_store(store)?;
-        let func_addr = Self::index_addr(&self.0.func_addrs, func_index, "function")?;
+        let func_addr = Self::index_addr(self.0.func_addrs.get(func_index), func_index, "function")?;
         Ok(Function { item: StoreItem::new(self.0.store_id, func_addr), module_id: self.id() })
     }
 
@@ -473,12 +516,7 @@ impl ModuleInstance {
     ///
     /// Tuples are supported up to arity 20. Use [`Self::func_untyped`] for larger signatures.
     pub fn func<P: IntoWasmValues, R: FromWasmValues>(&self, store: &Store, name: &str) -> Result<FunctionTyped<P, R>> {
-        self.validate_store(store)?;
-        let ExternVal::Func(func_addr) = self.require_export(name)? else {
-            return cold!(Err(Error::Other(format!("Export is not a function: {name}"))));
-        };
-
-        let func = Function { item: StoreItem::new(self.0.store_id, func_addr), module_id: self.id() };
+        let func = self.func_untyped(store, name)?;
         Self::validate_typed_func::<P, R>(store, &func, name)?;
         Ok(FunctionTyped { func, marker: core::marker::PhantomData })
     }
@@ -504,15 +542,12 @@ impl ModuleInstance {
         if ty.params() != params || ty.results() != results {
             cold_path();
 
-            #[cfg(feature = "debug")]
-            return Err(Error::Other(format!(
-                "function type mismatch for {func_name}: expected {:?}, actual {:?}",
+            return Err(Error::Other(error_message!(
+                "function type mismatch" | "function type mismatch for {}: expected {:?}, actual {:?}",
+                func_name,
                 FuncType::new(params, results),
                 ty
             )));
-
-            #[cfg(not(feature = "debug"))]
-            return Err(Error::Other(format!("function type mismatch for {func_name}")));
         }
 
         Ok(())
@@ -524,7 +559,7 @@ impl ModuleInstance {
             ExternVal::Memory(mem_addr) if mem_addr & crate::store::SHARED_MEM_BIT == 0 => {
                 Ok(Memory(StoreItem::new(self.0.store_id, mem_addr)))
             }
-            _ => cold!(Err(Error::Other(format!("Export is not a memory: {name}")))),
+            _ => cold!(Err(Error::InvalidExportType { name: name.into(), expected: "memory" })),
         }
     }
 
@@ -543,7 +578,7 @@ impl ModuleInstance {
     pub fn memory_shared(&self, name: &str) -> Result<MemoryShared> {
         match self.require_export(name)? {
             ExternVal::Memory(addr) if addr & SHARED_MEM_BIT != 0 => self.shared_backing(addr),
-            _ => Err(Error::Other(format!("Export is not a shared memory: {name}"))),
+            _ => Err(Error::InvalidExportType { name: name.into(), expected: "shared memory" }),
         }
     }
 
@@ -556,7 +591,7 @@ impl ModuleInstance {
     #[cfg_attr(docsrs, doc(cfg(feature = "guest-debug")))]
     #[cfg(feature = "guest-debug")]
     pub fn memory_by_index(&self, memory_index: MemAddr) -> Result<Memory> {
-        let addr = Self::index_addr(&self.0.mem_addrs, memory_index, "memory")?;
+        let addr = Self::index_addr(self.0.mem_addrs.get(memory_index as usize).copied(), memory_index, "memory")?;
         if addr & crate::store::SHARED_MEM_BIT != 0 {
             return Err(Error::UnsupportedFeature("use shared memory access for this index"));
         }
@@ -567,7 +602,7 @@ impl ModuleInstance {
     pub fn table(&self, name: &str) -> Result<Table> {
         match self.require_export(name)? {
             ExternVal::Table(table_addr) => Ok(Table(StoreItem::new(self.0.store_id, table_addr))),
-            _ => cold!(Err(Error::Other(format!("Export is not a table: {name}")))),
+            _ => cold!(Err(Error::InvalidExportType { name: name.into(), expected: "table" })),
         }
     }
 
@@ -580,14 +615,15 @@ impl ModuleInstance {
     #[cfg_attr(docsrs, doc(cfg(feature = "guest-debug")))]
     #[cfg(feature = "guest-debug")]
     pub fn table_by_index(&self, table_index: TableAddr) -> Result<Table> {
-        Ok(Table(StoreItem::new(self.0.store_id, Self::index_addr(&self.0.table_addrs, table_index, "table")?)))
+        let addr = Self::index_addr(self.0.table_addrs.get(table_index), table_index, "table")?;
+        Ok(Table(StoreItem::new(self.0.store_id, addr)))
     }
 
     /// Get a tag export by name.
     pub fn tag(&self, name: &str) -> Result<Tag> {
         match self.require_export(name)? {
             ExternVal::Tag(tag_addr) => Ok(Tag(StoreItem::new(self.0.store_id, tag_addr))),
-            _ => cold!(Err(Error::Other(format!("Export is not a tag: {name}")))),
+            _ => cold!(Err(Error::InvalidExportType { name: name.into(), expected: "tag" })),
         }
     }
 
@@ -595,7 +631,8 @@ impl ModuleInstance {
     #[cfg_attr(docsrs, doc(cfg(feature = "guest-debug")))]
     #[cfg(feature = "guest-debug")]
     pub fn tag_by_index(&self, tag_index: TagAddr) -> Result<Tag> {
-        Ok(Tag(StoreItem::new(self.0.store_id, Self::index_addr(&self.0.tag_addrs, tag_index, "tag")?)))
+        let addr = Self::index_addr(self.0.tag_addrs.get(tag_index), tag_index, "tag")?;
+        Ok(Tag(StoreItem::new(self.0.store_id, addr)))
     }
 
     /// Get the value of a global export by name.
@@ -607,7 +644,7 @@ impl ModuleInstance {
     pub fn global(&self, name: &str) -> Result<Global> {
         match self.require_export(name)? {
             ExternVal::Global(global_addr) => Ok(Global(StoreItem::new(self.0.store_id, global_addr))),
-            _ => cold!(Err(Error::Other(format!("Export is not a global: {name}")))),
+            _ => cold!(Err(Error::InvalidExportType { name: name.into(), expected: "global" })),
         }
     }
 
@@ -625,7 +662,8 @@ impl ModuleInstance {
     #[cfg_attr(docsrs, doc(cfg(feature = "guest-debug")))]
     #[cfg(feature = "guest-debug")]
     pub fn global_by_index(&self, global_index: GlobalAddr) -> Result<Global> {
-        Ok(Global(StoreItem::new(self.0.store_id, Self::index_addr(&self.0.global_addrs, global_index, "global")?)))
+        let addr = Self::index_addr(self.0.global_addrs.get(global_index as usize).copied(), global_index, "global")?;
+        Ok(Global(StoreItem::new(self.0.store_id, addr)))
     }
 
     /// Get the start function of the module
@@ -697,5 +735,50 @@ impl ModuleInstance {
             Some(func) => func.call(store, &[], &mut []).map(|_| Some(())),
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(all(test, feature = "parser"))]
+mod tests {
+    use super::{ModuleInstance, Result, Store};
+
+    #[test]
+    fn typed_lookup_requires_matching_signature() -> Result<()> {
+        let wasm = wat::parse_str(
+            r#"(module
+                (func (export "add") (param i32 i32) (result i32)
+                    (i32.add (local.get 0) (local.get 1)))
+                (func (export "pair") (result i32 i32)
+                    (i32.const 1) (i32.const 2)))"#,
+        )
+        .expect("valid WAT");
+        let module = crate::parse_bytes(&wasm)?;
+        let mut store = Store::default();
+        let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+
+        assert!(instance.func::<(i32, i32), i32>(&store, "add").is_ok());
+        assert!(instance.func::<i32, i32>(&store, "add").is_err());
+        assert!(instance.func::<(i32, i32), ()>(&store, "add").is_err());
+        assert!(instance.func::<(), (i32, i32)>(&store, "pair").is_ok());
+        assert!(instance.func::<(), i32>(&store, "pair").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exported_wasi_start_is_not_run_during_instantiation() -> Result<()> {
+        let wasm = wat::parse_str(
+            r#"(module
+                (table 1 funcref)
+                (func $_start (export "_start") unreachable)
+                (elem (i32.const 0) func $_start))"#,
+        )
+        .expect("valid WAT");
+        let module = crate::parse_bytes(&wasm)?;
+        let mut store = Store::default();
+        let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+
+        assert!(instance.start_func(&store)?.is_none());
+        assert!(instance.func::<(), ()>(&store, "_start")?.call(&mut store, ()).is_err());
+        Ok(())
     }
 }

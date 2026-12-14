@@ -98,12 +98,12 @@ fn new_function(state: &Rc<StoreState>, ty: &wasm_functype_t, callback: Callback
     result.map_or_else(failure, |object| boxed(wasm_ref_t(object)))
 }
 
-fn function_type(object: &Object) -> tinywasm::Result<FuncType> {
+fn with_function_type<T>(object: &Object, read: impl FnOnce(&FuncType) -> T) -> tinywasm::Result<T> {
     let state = object.state()?;
     let ObjectKind::Func(func, _) = &object.kind else {
         return Err(tinywasm::Error::Other("expected function".into()));
     };
-    state.access(|access| Ok(func.ty(access.store())?.clone()))
+    state.access(|access| func.ty(access.store()).map(read))
 }
 
 export! { pub unsafe extern "C" fn wasm_func_new(store: *mut wasm_store_t, ty: *const wasm_functype_t, callback: Callback) -> *mut wasm_func_t {
@@ -113,15 +113,15 @@ export! { pub unsafe extern "C" fn wasm_func_new_with_env(store: *mut wasm_store
     unsafe { new_function(&(*store).0, &*ty, CallbackData { function: CallbackFn::WithEnv(callback), environment: HostInfo { data: env, finalizer } }) }
 }}
 export! { pub unsafe extern "C" fn wasm_func_type(value: *const wasm_func_t) -> *mut wasm_functype_t {
-    function_type(unsafe { &(*value).0 })
-        .and_then(|ty| wasm_externtype_t::from_func(&ty).ok_or_else(|| tinywasm::Error::Other("function type is not representable by wasm.h".into())))
+    with_function_type(unsafe { &(*value).0 }, wasm_externtype_t::from_func)
+        .and_then(|ty| ty.ok_or_else(|| tinywasm::Error::Other("function type is not representable by wasm.h".into())))
         .map_or_else(failure, boxed)
 }}
 export! { pub unsafe extern "C" fn wasm_func_param_arity(value: *const wasm_func_t) -> usize {
-    function_type(unsafe { &(*value).0 }).map(|ty| ty.params().len()).unwrap_or_else(failure)
+    with_function_type(unsafe { &(*value).0 }, |ty| ty.params().len()).unwrap_or_else(failure)
 }}
 export! { pub unsafe extern "C" fn wasm_func_result_arity(value: *const wasm_func_t) -> usize {
-    function_type(unsafe { &(*value).0 }).map(|ty| ty.results().len()).unwrap_or_else(failure)
+    with_function_type(unsafe { &(*value).0 }, |ty| ty.results().len()).unwrap_or_else(failure)
 }}
 
 export! { pub unsafe extern "C" fn wasm_func_call(value: *const wasm_func_t, args: *const wasm_val_vec_t, results: *mut wasm_val_vec_t) -> *mut wasm_trap_t {

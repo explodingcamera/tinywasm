@@ -1,32 +1,28 @@
-# `tinywasm-parser`
+# <b>`tinywasm-parser`</b>
 
-This crate provides the parser and lowering pipeline that converts WebAssembly binaries into `tinywasm` modules.
+`tinywasm-parser` parses WebAssembly binaries and translates them into [TinyWasm](https://docs.rs/tinywasm) bytecode.
 
-## Features
+## Parse a module
 
-- `std`: Enables the use of `std` and `std::io` for parsing from files and streams.
-- `log`: Enables logging of the parsing process using the `log` crate.
-- `parallel`: Enables multithreaded function parsing. Requires `std`.
-- `validate`: Enables `wasmparser` validation. Enabled by default and configurable through `ParserOptions`.
-
-## Usage
+Use `parse_bytes`, `parse_file`, or `parse_stream` for the default settings. To change how the parser handles a module, pass `ParserOptions` to `Parser::new`:
 
 ```rust
 use tinywasm_parser::{Parser, ParserOptions};
 
-let bytes = include_bytes!("./file.wasm");
-
-let parser = Parser::default();
-let module = parser.parse_module_bytes(bytes)?;
-
-let parser = Parser::new(ParserOptions::default().with_optimize(false));
-let module = parser.parse_module_bytes(bytes)?;
-
-let module = parser.parse_module_file("path/to/file.wasm")?;
-let mut stream = std::fs::File::open("path/to/file.wasm")?;
-let module = parser.parse_module_stream(&mut stream)?;
+let options = ParserOptions::new().with_optimize(false);
+let parser = Parser::new(options);
+let module = parser.parse_module_bytes(include_bytes!("add.wasm"))?;
 ```
 
-If you just want the default configuration, the top-level `parse_bytes`, `parse_file`, and `parse_stream` helpers are thin wrappers around `Parser::default()`.
-
 For untrusted modules, keep validation enabled and configure [`ParseLimits`](https://docs.rs/tinywasm-parser/latest/tinywasm_parser/struct.ParseLimits.html).
+
+## Cargo features
+
+The default features are `std`, `validate`, `parallel`, `debug`, and `log`.
+
+- `std` enables parsing from files and streams.
+- `validate` checks modules with `wasmparser` during parsing.
+- `parallel` parses function bodies in parallel and enables `std`.
+- `debug` enables detailed error messages.
+- `log` enables logging through the `log` crate.
+- `portable-atomic` supports targets without native atomic compare-and-swap.

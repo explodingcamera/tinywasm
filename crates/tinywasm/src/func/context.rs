@@ -49,7 +49,7 @@ impl FuncContext<'_> {
 
     /// Get the value of a global export.
     pub fn global_get(&mut self, name: &str) -> Result<WasmValue> {
-        self.module().clone().global_get(self.store, name)
+        self.global(name)?.get(self.store)
     }
 
     /// Get a global export.
@@ -59,7 +59,7 @@ impl FuncContext<'_> {
 
     /// Set the value of a mutable global export.
     pub fn global_set(&mut self, name: &str, value: WasmValue) -> Result<()> {
-        self.module().clone().global_set(self.store, name, value)
+        self.global(name)?.set(self.store, value)
     }
 
     /// Charge additional fuel from the currently running resumable invocation.

@@ -1,17 +1,16 @@
 use core::hint::cold_path;
 
 use alloc::ffi::CString;
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::managed::{ReferentKind, StoreId, StoredRef};
 use crate::interpreter::ValueRef;
-use crate::store::TableInstance;
+use crate::store::{GcHandle, GcObject, TableInstance};
 use crate::{ArrayRef, Error, ExnRef, I31Ref, MemoryInstance, Result, Store, StructRef, Trap, WasmValue};
 use tinywasm_types::{
-    AbstractHeapType, Addr, CompositeType, FieldType, FuncType, GlobalType, MemAddr, MemoryType, StorageType,
-    TableAddr, TableType, TagAddr, TypeAddr, WasmType,
+    AbstractHeapType, Addr, CompositeType, FieldType, FuncType, GlobalType, MemoryType, StorageType, TableAddr,
+    TableType, TagAddr, TypeAddr, WasmType,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,16 +251,12 @@ fn gc_field_type(store: &Store, field: FieldType) -> GcFieldType {
     GcFieldType { storage, mutable: field.mutable }
 }
 
-fn rooted_object<T: StoredRef>(store: &Store, root: &T, kind: ReferentKind) -> Result<(ValueRef, TypeAddr)> {
+fn rooted_object<'a>(store: &'a Store, root: &impl StoredRef, kind: ReferentKind) -> Result<(GcHandle, &'a GcObject)> {
     let value = store.resolve_ref(root)?;
     if root.rooted_item().kind != kind {
         return Err(Trap::InvalidReference.into());
     }
-    let object = store.state.gc.get(value).ok_or(Trap::InvalidReference)?;
-    let crate::store::GcObjectKind::Composite(type_addr) = object.kind else {
-        return Err(Trap::InvalidReference.into());
-    };
-    Ok((value, type_addr))
+    Ok(store.state.gc.resolve(value).ok_or(Trap::InvalidReference)?)
 }
 
 /// A cursor over a [`Memory`] instance.
@@ -380,13 +375,7 @@ impl Memory {
         if ty.shared() {
             return Err(Error::UnsupportedFeature("use MemoryShared for shared memory"));
         }
-        let addr = MemAddr::try_from(store.state.memories.len())
-            .map_err(|_| Error::UnsupportedFeature("too many memories"))?;
-        if addr >= crate::store::SHARED_MEM_BIT {
-            return Err(Error::UnsupportedFeature("too many memories"));
-        }
-        let limiter = store.engine.config().resource_limiter.clone();
-        store.state.memories.push(MemoryInstance::new(ty, limiter.as_deref())?);
+        let addr = store.state.new_memory(ty, store.engine.config().resource_limiter.as_deref())?;
         Ok(Self(StoreItem::new(store.id(), addr)))
     }
 
@@ -469,17 +458,12 @@ impl Memory {
 
     /// Reads exactly `dst.len()` bytes from memory.
     pub fn read_exact(&self, store: &Store, offset: usize, dst: &mut [u8]) -> Result<()> {
-        let mem = self.instance(store)?;
-        mem.inner
-            .read_exact(offset, dst)
-            .ok_or_else(|| Trap::MemoryOutOfBounds { offset, len: dst.len(), max: mem.inner.len() }.into())
+        Ok(self.instance(store)?.inner.read_exact(offset, dst)?)
     }
 
     /// Reads `len` bytes from memory into a newly allocated buffer.
     pub fn read_vec(&self, store: &Store, offset: usize, len: usize) -> Result<Vec<u8>> {
-        self.instance(store)?.inner.read_vec(offset, len).ok_or_else(|| {
-            Error::Trap(crate::Trap::MemoryOutOfBounds { offset, len, max: self.instance(store).unwrap().inner.len() })
-        })
+        Ok(self.instance(store)?.inner.read_vec(offset, len)?)
     }
 
     /// Grows the memory by the given number of pages.
@@ -499,23 +483,17 @@ impl Memory {
 
     /// Copy a slice of memory to another place in memory.
     pub fn copy_within(&self, store: &mut Store, src: usize, dst: usize, len: usize) -> Result<()> {
-        self.instance_mut(store)?.copy_within(dst, src, len)?;
-        Ok(())
+        Ok(self.instance_mut(store)?.inner.copy_within(dst, src, len)?)
     }
 
     /// Fill a slice of memory with a value.
     pub fn fill(&self, store: &mut Store, offset: usize, len: usize, val: u8) -> Result<()> {
-        self.instance_mut(store)?.inner.fill(offset, len, val).ok_or_else(|| {
-            Error::Trap(crate::Trap::MemoryOutOfBounds { offset, len, max: self.instance(store).unwrap().inner.len() })
-        })
+        Ok(self.instance_mut(store)?.inner.fill(offset, len, val)?)
     }
 
     /// Copies a full slice into memory.
     pub fn copy_from_slice(&self, store: &mut Store, offset: usize, data: &[u8]) -> Result<()> {
-        let mem = self.instance_mut(store)?;
-        mem.inner
-            .write_all(offset, data)
-            .ok_or_else(|| Trap::MemoryOutOfBounds { offset, len: data.len(), max: mem.inner.len() }.into())
+        Ok(self.instance_mut(store)?.inner.write_all(offset, data)?)
     }
 
     /// Copies a nul-terminated C string into memory.
@@ -533,8 +511,9 @@ impl Memory {
 
     /// Reads a C-style string from memory.
     pub fn read_cstring(&self, store: &Store, offset: usize, len: usize) -> Result<CString> {
-        CString::from_vec_with_nul(self.read_vec(store, offset, len)?)
-            .map_err(|e| crate::Error::Other(format!("Invalid C-style string: {e}")))
+        CString::from_vec_with_nul(self.read_vec(store, offset, len)?).map_err(|e| {
+            crate::Error::Other(error_message!("Invalid C-style string" | "Invalid C-style string: {}", e))
+        })
     }
 
     /// Reads a C-style string from memory, stopping at the first null byte.
@@ -544,14 +523,15 @@ impl Memory {
             return Err(crate::Error::Other("Invalid C-style string: missing null terminator".to_string()));
         };
 
-        CString::from_vec_with_nul(bytes[..=null].to_vec())
-            .map_err(|e| crate::Error::Other(format!("Invalid C-style string: {e}")))
+        CString::from_vec_with_nul(bytes[..=null].to_vec()).map_err(|e| {
+            crate::Error::Other(error_message!("Invalid C-style string" | "Invalid C-style string: {}", e))
+        })
     }
 
     /// Reads a UTF-8 string from memory.
     pub fn read_string(&self, store: &Store, offset: usize, len: usize) -> Result<String> {
         String::from_utf8(self.read_vec(store, offset, len)?)
-            .map_err(|e| crate::Error::Other(format!("Invalid UTF-8 string: {e}")))
+            .map_err(|e| crate::Error::Other(error_message!("Invalid UTF-8 string" | "Invalid UTF-8 string: {}", e)))
     }
 
     /// Reads a JavaScript-style utf-16 string from memory.
@@ -561,7 +541,9 @@ impl Memory {
         }
         let bytes = self.read_vec(store, offset, len)?;
         let code_units = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>();
-        String::from_utf16(&code_units).map_err(|error| crate::Error::Other(format!("Invalid UTF-16 string: {error}")))
+        String::from_utf16(&code_units).map_err(|error| {
+            crate::Error::Other(error_message!("Invalid UTF-16 string" | "Invalid UTF-16 string: {}", error))
+        })
     }
 }
 
@@ -571,14 +553,14 @@ fn table_value_to_element(
     value: WasmValue,
 ) -> Result<ValueRef, Trap> {
     let WasmValue::Ref(reference) = &value else {
-        return Err(Trap::Other("invalid table value type"));
+        return Err(Trap::InvalidTableValueType);
     };
     if !store.value_matches_type(&value, WasmType::Ref(element_type)) {
-        return Err(Trap::Other("invalid table value type"));
+        return Err(Trap::InvalidTableValueType);
     }
     store.encode_ref(reference).map_err(|error| match error {
         Error::Trap(trap) => trap,
-        _ => Trap::Other("invalid table value type"),
+        _ => Trap::InvalidTableValueType,
     })
 }
 
@@ -595,8 +577,8 @@ impl I31Ref {
 impl StructRef {
     /// Returns this struct's canonical type.
     pub fn ty(&self, store: &Store) -> Result<GcType> {
-        let (_, type_addr) = rooted_object(store, self, ReferentKind::Struct)?;
-        Ok(GcType(StoreItem::new(store.id(), type_addr)))
+        let (_, object) = rooted_object(store, self, ReferentKind::Struct)?;
+        Ok(GcType(StoreItem::new(store.id(), object.composite_type()?)))
     }
 
     /// Reads one field.
@@ -604,64 +586,48 @@ impl StructRef {
     /// Packed integer fields are returned as zero-extended `i32` values. Mutable
     /// Store access is required to register owned reference results.
     pub fn field(&self, store: &mut Store, index: usize) -> Result<WasmValue> {
-        let (reference, type_addr) = rooted_object(store, self, ReferentKind::Struct)?;
-        let storage = store
-            .state
-            .get_type(type_addr)
-            .as_struct()
-            .unwrap()
-            .fields
+        let (_, object) = rooted_object(store, self, ReferentKind::Struct)?;
+        let storage = struct_fields(store, object.composite_type()?)
             .get(index)
             .ok_or_else(|| Error::other("struct field out of bounds"))?
             .storage;
-        let value = *store.state.gc.get(reference).unwrap().values.get(index).unwrap();
-        value.into_wasm(store, storage.unpacked())
+        object.values[index].into_wasm(store, storage.unpacked())
     }
 
     /// Reads all fields in declaration order.
     ///
     /// Mutable Store access is required because reference results are registered with the Store.
     pub fn fields(&self, store: &mut Store) -> Result<Vec<WasmValue>> {
-        let (reference, type_addr) = rooted_object(store, self, ReferentKind::Struct)?;
-        let field_count = store.state.get_type(type_addr).as_struct().unwrap().fields.len();
-        let mut values = Vec::new();
-        values.try_reserve_exact(field_count).map_err(|_| Trap::OutOfMemory)?;
-        for index in 0..field_count {
-            let storage = store.state.get_type(type_addr).as_struct().unwrap().fields[index].storage;
-            let value = store.state.gc.get(reference).unwrap().values[index];
-            values.push(value.into_wasm(store, storage.unpacked())?);
-        }
-        Ok(values)
+        let (handle, object) = rooted_object(store, self, ReferentKind::Struct)?;
+        let type_addr = object.composite_type()?;
+        read_gc_fields(store, handle, object.values.len(), |store, index| {
+            struct_fields(store, type_addr)[index].storage.unpacked()
+        })
     }
 
     /// Writes one mutable field after validating its canonical value type.
     ///
     /// Writes to packed integer fields truncate the input to the field width.
     pub fn set_field(&self, store: &mut Store, index: usize, value: WasmValue) -> Result<()> {
-        let (reference, type_addr) = rooted_object(store, self, ReferentKind::Struct)?;
-        let field = *store
-            .state
-            .get_type(type_addr)
-            .as_struct()
-            .unwrap()
-            .fields
+        let (handle, object) = rooted_object(store, self, ReferentKind::Struct)?;
+        let field = *struct_fields(store, object.composite_type()?)
             .get(index)
             .ok_or_else(|| Error::other("struct field out of bounds"))?;
-        set_gc_value(store, reference, index, field, value, "struct field")
+        set_gc_value(store, handle, index, field, value, "struct field")
     }
 }
 
 impl ArrayRef {
     /// Returns this array's canonical type.
     pub fn ty(&self, store: &Store) -> Result<GcType> {
-        let (_, type_addr) = rooted_object(store, self, ReferentKind::Array)?;
-        Ok(GcType(StoreItem::new(store.id(), type_addr)))
+        let (_, object) = rooted_object(store, self, ReferentKind::Array)?;
+        Ok(GcType(StoreItem::new(store.id(), object.composite_type()?)))
     }
 
     /// Returns the number of array elements.
     pub fn len(&self, store: &Store) -> Result<usize> {
-        let (reference, _) = rooted_object(store, self, ReferentKind::Array)?;
-        Ok(store.state.gc.get(reference).unwrap().values.len())
+        let (_, object) = rooted_object(store, self, ReferentKind::Array)?;
+        Ok(object.values.len())
     }
 
     /// Returns whether the array contains no elements.
@@ -674,9 +640,9 @@ impl ArrayRef {
     /// Packed integer elements are returned as zero-extended `i32` values. Mutable
     /// Store access is required to register owned reference results.
     pub fn get(&self, store: &mut Store, index: usize) -> Result<WasmValue> {
-        let (reference, type_addr) = rooted_object(store, self, ReferentKind::Array)?;
-        let storage = store.state.get_type(type_addr).as_array().unwrap().field.storage;
-        let value = *store.state.gc.get(reference).unwrap().values.get(index).ok_or(Trap::ArrayOutOfBounds)?;
+        let (_, object) = rooted_object(store, self, ReferentKind::Array)?;
+        let storage = store.state.get_type(object.composite_type()?).as_array().unwrap().field.storage;
+        let value = *object.values.get(index).ok_or(Trap::ArrayOutOfBounds)?;
         value.into_wasm(store, storage.unpacked())
     }
 
@@ -684,70 +650,67 @@ impl ArrayRef {
     ///
     /// Writes to packed integer elements truncate the input to the element width.
     pub fn set(&self, store: &mut Store, index: usize, value: WasmValue) -> Result<()> {
-        let (reference, type_addr) = rooted_object(store, self, ReferentKind::Array)?;
-        let field = store.state.get_type(type_addr).as_array().unwrap().field;
-        if index >= store.state.gc.get(reference).unwrap().values.len() {
-            return Err(Trap::ArrayOutOfBounds.into());
-        }
-        set_gc_value(store, reference, index, field, value, "array element")
+        let (handle, object) = rooted_object(store, self, ReferentKind::Array)?;
+        let field = store.state.get_type(object.composite_type()?).as_array().unwrap().field;
+        object.array_range(index, 1)?;
+        set_gc_value(store, handle, index, field, value, "array element")
     }
+}
+
+fn struct_fields(store: &Store, ty: TypeAddr) -> &[FieldType] {
+    &store.state.get_type(ty).as_struct().unwrap().fields
+}
+
+fn read_gc_fields(
+    store: &mut Store,
+    handle: GcHandle,
+    len: usize,
+    field_type: impl Fn(&Store, usize) -> WasmType,
+) -> Result<Vec<WasmValue>> {
+    let mut fields = Vec::new();
+    fields.try_reserve_exact(len).map_err(|_| Trap::OutOfMemory)?;
+    for index in 0..len {
+        let value = store.state.gc.get_handle(handle).unwrap().values[index];
+        fields.push(value.into_wasm(store, field_type(store, index))?);
+    }
+    Ok(fields)
 }
 
 fn set_gc_value(
     store: &mut Store,
-    reference: ValueRef,
+    handle: GcHandle,
     index: usize,
     field: FieldType,
     value: WasmValue,
     field_name: &'static str,
 ) -> Result<()> {
     if !field.mutable {
-        return Err(Error::other(format!("{field_name} is immutable")));
+        return Err(Error::other(error_message!("field is immutable" | "{} is immutable", field_name)));
     }
     let expected = field.storage.unpacked();
     if !store.value_matches_type(&value, expected) {
-        return Err(Error::other(format!("invalid {field_name} value type")));
+        return Err(Error::other(error_message!("invalid field value type" | "invalid {} value type", field_name)));
     }
-    let value = match (field.storage, value.to_runtime(store)?) {
-        (StorageType::I8, crate::interpreter::RuntimeValue::Value32(value)) => {
-            crate::interpreter::RuntimeValue::Value32(value as u8 as u32)
-        }
-        (StorageType::I16, crate::interpreter::RuntimeValue::Value32(value)) => {
-            crate::interpreter::RuntimeValue::Value32(value as u16 as u32)
-        }
-        (_, value) => value,
-    };
-    let handle = store.state.gc.handle(reference).ok_or(Trap::InvalidReference)?;
+    let value = value.to_runtime(store)?.pack(field.storage);
     store.state.gc.set(handle, index, value).ok_or_else(|| Trap::InvalidReference.into())
 }
 
 impl ExnRef {
     /// Returns the exception's tag.
     pub fn tag(&self, store: &Store) -> Result<Tag> {
-        let (_, tag_addr) = exception_object(store, self)?;
-        Ok(Tag(StoreItem::new(store.id(), tag_addr)))
+        let (_, object) = rooted_object(store, self, ReferentKind::Exception)?;
+        Ok(Tag(StoreItem::new(store.id(), object.exception_tag()?)))
     }
 
     /// Reads one exception payload field.
     ///
     /// Mutable Store access is required because reference results are registered with the Store.
     pub fn field(&self, store: &mut Store, index: usize) -> Result<WasmValue> {
-        let (reference, tag_addr) = exception_object(store, self)?;
-        let type_addr = store.state.get_tag(tag_addr).type_addr;
-        let ty = *store
-            .state
-            .get_canonical_func_type(type_addr)
-            .params()
-            .get(index)
-            .ok_or_else(|| Error::other("exception payload field out of bounds"))?;
-        let value = *store
-            .state
-            .gc
-            .get(reference)
-            .unwrap()
-            .values
-            .get(index)
-            .ok_or_else(|| Error::other("exception payload field out of bounds"))?;
+        let (_, object) = rooted_object(store, self, ReferentKind::Exception)?;
+        let params = exception_params(store, object.exception_tag()?);
+        let (Some(&ty), Some(&value)) = (params.get(index), object.values.get(index)) else {
+            return Err(Error::other("exception payload field out of bounds"));
+        };
         value.into_wasm(store, ty)
     }
 
@@ -755,30 +718,14 @@ impl ExnRef {
     ///
     /// Mutable Store access is required because reference results are registered with the Store.
     pub fn fields(&self, store: &mut Store) -> Result<Vec<WasmValue>> {
-        let (reference, tag_addr) = exception_object(store, self)?;
-        let type_addr = store.state.get_tag(tag_addr).type_addr;
-        let field_count = store.state.gc.get(reference).unwrap().values.len();
-        let mut fields = Vec::new();
-        fields.try_reserve_exact(field_count).map_err(|_| Trap::OutOfMemory)?;
-        for index in 0..field_count {
-            let ty = store.state.get_canonical_func_type(type_addr).params()[index];
-            let value = store.state.gc.get(reference).unwrap().values[index];
-            fields.push(value.into_wasm(store, ty)?);
-        }
-        Ok(fields)
+        let (handle, object) = rooted_object(store, self, ReferentKind::Exception)?;
+        let tag = object.exception_tag()?;
+        read_gc_fields(store, handle, object.values.len(), |store, index| exception_params(store, tag)[index])
     }
 }
 
-fn exception_object(store: &Store, root: &ExnRef) -> Result<(ValueRef, TagAddr)> {
-    let reference = store.resolve_ref(root)?;
-    if root.rooted_item().kind != ReferentKind::Exception {
-        return Err(Trap::InvalidReference.into());
-    }
-    let object = store.state.gc.get(reference).ok_or(Trap::InvalidReference)?;
-    let crate::store::GcObjectKind::Exception(tag_addr) = object.kind else {
-        return Err(Trap::InvalidReference.into());
-    };
-    Ok((reference, tag_addr))
+fn exception_params(store: &Store, tag: TagAddr) -> &[WasmType] {
+    store.state.get_canonical_func_type(store.state.get_tag(tag).type_addr).params()
 }
 
 impl Table {
@@ -933,5 +880,30 @@ impl Tag {
     pub fn ty<'a>(&self, store: &'a Store) -> Result<&'a FuncType> {
         self.0.validate_store(store)?;
         Ok(store.state.get_canonical_func_type(store.state.get_tag(self.0.addr).type_addr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Memory, MemoryType, Result, Store};
+
+    #[test]
+    fn copy_within_takes_source_before_destination() -> Result<()> {
+        let mut store = Store::default();
+        let memory = Memory::try_new(&mut store, MemoryType::default().with_page_count_initial(1))?;
+        memory.copy_from_slice(&mut store, 0, &[1, 2, 3, 4])?;
+        memory.copy_within(&mut store, 0, 4, 4)?;
+        assert_eq!(memory.read_vec(&store, 0, 8)?, &[1, 2, 3, 4, 1, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_js_string_decodes_surrogate_pairs() -> Result<()> {
+        let mut store = Store::default();
+        let memory = Memory::try_new(&mut store, MemoryType::default().with_page_count_initial(1))?;
+        memory.copy_from_slice(&mut store, 0, &[0x3d, 0xd8, 0x00, 0xde])?;
+        assert_eq!(memory.read_js_string(&store, 0, 4)?, "😀");
+        assert!(memory.read_js_string(&store, 0, 3).is_err());
+        Ok(())
     }
 }

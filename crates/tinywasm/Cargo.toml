@@ -15,89 +15,6 @@ categories.workspace = true
 features = ["std", "validate", "parser", "archive", "log", "canonicalize-nans", "state", "debug", "guest-debug", "external-host-calls"]
 rustdoc-args = ["--cfg", "docsrs"]
 
-[lib]
-name = "tinywasm"
-path = "src/lib.rs"
-
-[[test]]
-name = "host_execution"
-required-features = ["external-host-calls"]
-
-[[test]]
-harness = false
-name = "test-wasm-1"
-
-[[test]]
-harness = false
-name = "test-wasm-3"
-
-[[test]]
-harness = false
-name = "test-wasm-2"
-
-[[test]]
-harness = false
-name = "test-wasm-latest"
-
-[[test]]
-harness = false
-name = "test-wasm-multi-memory"
-
-[[test]]
-harness = false
-name = "test-wasm-threads"
-
-[[test]]
-harness = false
-name = "test-wast"
-test = false
-
-[[test]]
-harness = false
-name = "test-wasm-custom-page-sizes"
-
-[[test]]
-harness = false
-name = "test-wasm-custom"
-
-[[test]]
-harness = false
-name = "test-wasm-exceptions"
-
-[[test]]
-harness = false
-name = "test-wasm-gc"
-
-[[test]]
-harness = false
-name = "test-wasm-memory64"
-
-[[test]]
-harness = false
-name = "test-wasm-relaxed-simd"
-
-[[test]]
-harness = false
-name = "test-wasm-simd"
-
-[[test]]
-harness = false
-name = "test-wasm-wide-arithmetic"
-
-[dependencies]
-log = { workspace = true, optional = true }
-portable-atomic = { version = "1.15.0", default-features = false, optional = true }
-tinywasm-parser = { workspace = true, optional = true }
-tinywasm-types = { workspace = true }
-
-[dev-dependencies]
-tinywasm-cli = { path = "../cli", features = ["tests", "wat"] }
-wasm-testsuite.workspace = true
-wat.workspace = true
-
-[build-dependencies]
-autocfg = "1.5"
-
 [features]
 # Optional bounded diagnostic snapshots and original Wasm source offsets.
 diagnostics = ["tinywasm-types/diagnostics", "tinywasm-parser?/diagnostics"]
@@ -133,8 +50,8 @@ archive = ["tinywasm-types/archive"]
 # canonicalize all NaN values to a single representation
 canonicalize-nans = []
 
-# derive Debug for runtime/types structs
-debug = ["tinywasm-types/debug"]
+# derive Debug for runtime/types structs and enable detailed error formatting
+debug = ["tinywasm-parser?/debug", "tinywasm-types/debug"]
 
 # expose module-internal by-index inspection APIs for non-exported entities (for testing and debugging)
 guest-debug = []
@@ -142,7 +59,7 @@ guest-debug = []
 # enable all supported nightly-only optimizations
 nightly = ["nightly-abort-immediate", "nightly-core-float-math", "nightly-rust-preserve-none", "nightly-tail-calls"]
 
-# abort in place on internal invariant violations in release builds when supported by the compiler
+# abort in place on internal invariant violations when supported by the compiler
 nightly-abort-immediate = []
 
 # use compiler floating-point operations in no_std builds when supported
@@ -158,6 +75,32 @@ nightly-rust-preserve-none = ["nightly-tail-calls"]
 # note: for x86 backend selection, compile with x86-64-v3 target features
 # (for example: `RUSTFLAGS="-C target-cpu=x86-64-v3"`)
 simd-intrinsics = []
+
+[lib]
+name = "tinywasm"
+path = "src/lib.rs"
+
+[[test]]
+name = "host_execution"
+required-features = ["external-host-calls"]
+
+[[test]]
+harness = false
+name = "wast"
+
+[dependencies]
+log = { workspace = true, optional = true }
+portable-atomic = { version = "1.15", default-features = false, optional = true }
+tinywasm-parser = { workspace = true, optional = true }
+tinywasm-types = { workspace = true }
+
+[dev-dependencies]
+tinywasm-cli = { path = "../cli", features = ["wast"] }
+wasm-testsuite.workspace = true
+wat.workspace = true
+
+[build-dependencies]
+autocfg = "1.5"
 
 [lints]
 workspace = true

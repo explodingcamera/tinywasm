@@ -11,10 +11,10 @@ keywords = ["tinywasm", "wasi", "wasm", "webassembly"]
 categories = ["wasm"]
 
 [dependencies]
-cap-fs-ext = "4.0.3"
-cap-std = "4.0.3"
-getrandom = "0.4.3"
-rustix = { version = "1.1.6", features = ["event", "fs", "net"] }
+cap-fs-ext = "4.0"
+cap-std = "4.0"
+getrandom = "0.4"
+rustix = { version = "1.1", features = ["event", "fs", "net"] }
 tinywasm = { workspace = true, default-features = false, features = ["state"] }
 
 [dev-dependencies]

@@ -22,7 +22,7 @@ jobs:
             core_args: "--features external-host-calls,diagnostics"
             capi_args: "--features external-host-calls,diagnostics"
           - os: windows-2025
-            rust: nightly-2026-08-28
+            rust: nightly
             extra: "--tail-calls"
             core_args: "--no-default-features --features full,std,nightly-tail-calls,external-host-calls,diagnostics"
             capi_args: "--features external-host-calls,tinywasm/nightly-tail-calls,diagnostics"
@@ -31,7 +31,7 @@ jobs:
       WASM_EXT_TEST_ONLY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: ${{ matrix.rust }}
       - if: runner.os != 'Windows'
@@ -54,7 +54,7 @@ jobs:
       CC: clang
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: nightly
           components: rust-src
@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: nightly
           components: miri

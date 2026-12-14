@@ -1,6 +1,6 @@
 use tinywasm::FuncContext;
 
-use crate::p1::abi::{Errno, INVAL, SUCCESS, realtime_now};
+use crate::p1::abi::{Errno, INVAL, realtime_now};
 use crate::p1::ctx::state;
 use crate::p1::memory::GuestMemory;
 
@@ -11,7 +11,7 @@ pub(super) fn clock_res_get(mut ctx: FuncContext<'_>, (clock_id, result_ptr): (i
         return Ok(INVAL);
     }
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &1_u64.to_le_bytes()).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &1_u64.to_le_bytes())))
 }
 
 pub(super) fn clock_time_get(
@@ -24,5 +24,5 @@ pub(super) fn clock_time_get(
         _ => return Ok(INVAL),
     };
     let memory = GuestMemory::new(&ctx)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &timestamp.to_le_bytes()).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &timestamp.to_le_bytes())))
 }

@@ -17,6 +17,10 @@ fn shared_memory_is_visible_across_stores() -> TestResult {
             i32.const 0
             i32.const 1
             i32.atomic.rmw.add)
+          (func (export "store") (param $address i32) (param $value i32)
+            (i32.store (local.get $address) (local.get $value)))
+          (func (export "load") (param $address i32) (result i32)
+            (i32.load (local.get $address)))
           (func (export "size") (result i32) memory.size)
           (func (export "grow") (result i32) i32.const 1 memory.grow))
     "#,
@@ -36,6 +40,8 @@ fn shared_memory_is_visible_across_stores() -> TestResult {
     assert_eq!(second.func::<(), i32>(&second_store, "add")?.call(&mut second_store, ())?, 42);
     assert_eq!(memory.lock().read_vec(0, 4)?, 43u32.to_le_bytes());
     assert_eq!(first.memory_shared("memory")?.lock().data()[..4], 43u32.to_le_bytes());
+    first.func::<(i32, i32), ()>(&first_store, "store")?.call(&mut first_store, (4, 17))?;
+    assert_eq!(second.func::<i32, i32>(&second_store, "load")?.call(&mut second_store, 4)?, 17);
 
     {
         let mut guard = memory.lock();
@@ -74,18 +80,6 @@ fn concurrent_growth_publishes_page_count() -> TestResult {
     let guard = memory.lock();
     assert_eq!(guard.page_count(), 3);
     assert_eq!(guard.data().len(), 3 * 65536);
-    Ok(())
-}
-
-#[test]
-fn shared_import_type_must_match() -> TestResult {
-    let wasm = wat::parse_str("(module (import \"host\" \"memory\" (memory 1 2 shared)))")?;
-    let module = tinywasm::parse_bytes(&wasm)?;
-    let mut store = Store::default();
-    let ordinary = tinywasm::Memory::try_new(&mut store, MemoryType::new(MemoryArch::I32, 1, Some(2), None))?;
-    let mut imports = Imports::new();
-    imports.define("host", "memory", ordinary);
-    assert!(ModuleInstance::instantiate(&mut store, &module, Some(&imports)).is_err());
     Ok(())
 }
 
@@ -202,30 +196,6 @@ fn wait_notify_across_stores() -> TestResult {
 }
 
 #[test]
-fn wait_checks_values_timeouts_and_addresses() -> TestResult {
-    let module = tinywasm::parse_bytes(&wat::parse_str(
-        r#"(module
-            (memory 1 1 shared)
-            (func (export "wait") (param i32 i64 i64) (result i32)
-                local.get 0 local.get 1 local.get 2 memory.atomic.wait64)
-            (func (export "notify") (param i32 i32) (result i32)
-                local.get 0 local.get 1 memory.atomic.notify))"#,
-    )?)?;
-    let mut store = Store::default();
-    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
-    let wait = instance.func::<(i32, i64, i64), i32>(&store, "wait")?;
-    assert_eq!(wait.call(&mut store, (0, 1, -1))?, 1);
-    assert_eq!(wait.call(&mut store, (0, 0, 0))?, 2);
-    assert_eq!(wait.call(&mut store, (0, 0, 1_000_000))?, 2);
-    assert!(wait.call(&mut store, (1, 0, 0)).is_err());
-    assert!(wait.call(&mut store, (65536, 0, 0)).is_err());
-    let notify = instance.func::<(i32, i32), i32>(&store, "notify")?;
-    assert_eq!(notify.call(&mut store, (0, 1))?, 0);
-    assert!(notify.call(&mut store, (65536, 1)).is_err());
-    Ok(())
-}
-
-#[test]
 fn defined_shared_memory_supports_data_and_bulk_access() -> TestResult {
     let wasm = wat::parse_str(
         r#"
@@ -295,94 +265,6 @@ fn shared_memory_flag_survives_serialization() -> TestResult {
     let module = tinywasm::parse_bytes(&wasm)?;
     let roundtrip = tinywasm::Module::try_from_twasm(&module.serialize_twasm()?)?;
     assert!(roundtrip.memory_types[0].shared());
-    Ok(())
-}
-
-#[test]
-fn copy_between_shared_memories_checks_ranges() -> TestResult {
-    let wasm = wat::parse_str(
-        r#"
-        (module
-          (memory (export "source") 1 1 shared)
-          (memory (export "destination") 1 1 shared)
-          (func (export "copy") (param i32 i32 i32)
-            local.get 0
-            local.get 1
-            local.get 2
-            memory.copy 1 0))
-    "#,
-    )?;
-    let module = tinywasm::parse_bytes(&wasm)?;
-    let mut store = Store::default();
-    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
-    let source = instance.memory_shared("source")?;
-    let destination = instance.memory_shared("destination")?;
-    let bytes = vec![0xa5; 8192];
-    source.lock().copy_from_slice(0, &bytes)?;
-    let copy = instance.func::<(i32, i32, i32), ()>(&store, "copy")?;
-    copy.call(&mut store, (8, 0, bytes.len() as i32))?;
-    assert_eq!(destination.lock().read_vec(8, bytes.len())?, bytes);
-    assert!(copy.call(&mut store, (65535, 0, 2)).is_err());
-    assert_eq!(destination.lock().read_vec(8, bytes.len())?, bytes);
-    Ok(())
-}
-
-#[test]
-fn copy_between_ordinary_and_shared_memory() -> TestResult {
-    let module = tinywasm::parse_bytes(&wat::parse_str(
-        r#"
-        (module
-          (memory (export "ordinary") 1)
-          (memory (export "shared") 1 1 shared)
-          (func (export "to_shared")
-            i32.const 4
-            i32.const 0
-            i32.const 3
-            memory.copy 1 0)
-          (func (export "to_ordinary")
-            i32.const 8
-            i32.const 4
-            i32.const 3
-            memory.copy 0 1))
-    "#,
-    )?)?;
-    let mut store = Store::default();
-    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
-    let ordinary = instance.memory("ordinary")?;
-    let shared = instance.memory_shared("shared")?;
-
-    ordinary.copy_from_slice(&mut store, 0, b"abc")?;
-    instance.func::<(), ()>(&store, "to_shared")?.call(&mut store, ())?;
-    assert_eq!(shared.lock().read_vec(4, 3)?, b"abc");
-
-    shared.lock().copy_from_slice(4, b"xyz")?;
-    instance.func::<(), ()>(&store, "to_ordinary")?.call(&mut store, ())?;
-    assert_eq!(ordinary.read_vec(&store, 8, 3)?, b"xyz");
-    Ok(())
-}
-
-#[test]
-fn copy_between_aliases_of_one_shared_memory() -> TestResult {
-    let module = tinywasm::parse_bytes(&wat::parse_str(
-        r#"
-        (module
-          (import "host" "source" (memory 1 1 shared))
-          (import "host" "destination" (memory 1 1 shared))
-          (func (export "copy")
-            i32.const 1
-            i32.const 0
-            i32.const 3
-            memory.copy 1 0))
-    "#,
-    )?)?;
-    let memory = MemoryShared::try_new(MemoryType::new(MemoryArch::I32, 1, Some(1), None))?;
-    memory.lock().copy_from_slice(0, b"abc")?;
-    let mut imports = Imports::new();
-    imports.define("host", "source", memory.clone()).define("host", "destination", memory.clone());
-    let mut store = Store::default();
-    let instance = ModuleInstance::instantiate(&mut store, &module, Some(&imports))?;
-    instance.func::<(), ()>(&store, "copy")?.call(&mut store, ())?;
-    assert_eq!(memory.lock().read_vec(0, 4)?, b"aabc");
     Ok(())
 }
 

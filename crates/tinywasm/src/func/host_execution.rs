@@ -1,10 +1,11 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 
 use super::{FuncContext, Function};
+use crate::interpreter::ScalarValues;
 use crate::interpreter::executor::{Budget, ExecOutcome, Executor, HostCall};
 use crate::interpreter::stack::CallFrame;
 use crate::store::FuncValueTypes;
-use crate::{Error, Result, Store, Trap, WasmValue, types::TypeAddr};
+use crate::{Error, Result, Store, WasmValue, types::TypeAddr};
 
 /// Progress of an invocation whose host calls are handled by the embedder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +35,13 @@ pub struct HostExecution<'store> {
 
 enum State {
     Ready(CallFrame),
-    ReturnFromHost(HostCall),
-    Pending { function: Function, params: Vec<WasmValue>, continuation: Option<HostCall> },
+    /// Resume after a host call with the top scalar result of each lane.
+    AfterHost(HostCall, ScalarValues),
+    Pending {
+        function: Function,
+        params: Vec<WasmValue>,
+        continuation: Option<HostCall>,
+    },
     Completed,
     Finished,
 }
@@ -77,9 +83,10 @@ impl Function {
                 }
                 let wasm = store.code.funcs.wasm(self.addr());
                 let (params_count, locals, max_stack) = (wasm.func.params, wasm.func.locals, wasm.func.max_stack);
+
                 store.push_wasm_values(params)?;
                 let base = store.value_stack.enter_locals(&params_count, &locals, &max_stack)?;
-                Ok(State::Ready(CallFrame::new(self.addr(), base, locals)))
+                Ok(State::Ready(CallFrame::new(self.addr(), base)))
             })()
             .inspect_err(|_| store.value_stack.clear())?
         };
@@ -134,8 +141,8 @@ impl<'store> HostExecution<'store> {
             store.execution_fuel = fuel;
             match state {
                 State::Ready(frame) => Executor::new(&mut store, frame, 0, Budget::Fuel).run(),
-                State::ReturnFromHost(call) => {
-                    Executor::new(&mut store, call.caller, 0, Budget::Fuel).return_from_host()
+                State::AfterHost(call, results) => {
+                    Executor::new(&mut store, call.caller, 0, Budget::Fuel).resume_host(results, call.tail)
                 }
                 _ => unreachable!(),
             }
@@ -150,9 +157,8 @@ impl<'store> HostExecution<'store> {
                 let host = store.code.funcs.host(call.func);
                 let type_addr = host.type_addr;
                 let callback = host.func.clone();
-                callback.call_stack(&mut store, call.module, type_addr)?;
-                let mut executor = Executor::new(&mut store, call.caller, 0, Budget::Fuel);
-                if call.tail { executor.return_from_host() } else { executor.run() }
+                let results = callback.call(&mut store, call.module, type_addr, call.arguments)?;
+                Executor::new(&mut store, call.caller, 0, Budget::Fuel).resume_host(results, call.tail)
             })();
         }
         #[cfg(feature = "diagnostics")]
@@ -174,9 +180,12 @@ impl<'store> HostExecution<'store> {
             }
             ExecOutcome::Host(call) => {
                 let type_addr = self.store.code.funcs.type_addr(call.func);
-                let base =
-                    self.store.value_stack.base_before(self.store.get_func_type(call.func).params().iter().collect());
-                let params = self.store.stack_value_iter(type_addr, FuncValueTypes::Params, base)?.collect();
+                // Decode the stacked arguments and the scalar tops into rooted values.
+                let base = self.store.call_parameter_base(type_addr);
+                let params = self
+                    .store
+                    .call_value_iter(type_addr, FuncValueTypes::Params, base, Some(call.arguments))?
+                    .collect();
                 self.store.value_stack.truncate_to_base(base);
                 let function =
                     Function { item: crate::StoreItem::new(self.store.id(), call.func), module_id: call.module };
@@ -259,11 +268,16 @@ impl PendingHostCall<'_, '_> {
         }
         let State::Pending { continuation, .. } = &self.execution.state else { unreachable!() };
         if let Some(call) = *continuation {
-            if let Err(error) = self.execution.store.push_wasm_values(results) {
-                self.execution.finish();
-                return Err(error);
+            let type_addr = self.execution.store.code.funcs.type_addr(call.func);
+            let base = self.execution.store.value_stack.base();
+            let pushed = self.execution.store.push_call_values::<true, true>(type_addr, results.iter().cloned(), base);
+            match pushed {
+                Ok(scalars) => self.execution.state = State::AfterHost(call, scalars),
+                Err(error) => {
+                    self.execution.finish();
+                    return Err(error);
+                }
             }
-            self.execution.state = if call.tail { State::ReturnFromHost(call) } else { State::Ready(call.caller) };
         } else {
             self.execution.results.clone_from_slice(results);
             self.execution.state = State::Completed;
@@ -291,7 +305,7 @@ impl PendingHostCall<'_, '_> {
         };
         if let Err(error) = result {
             self.execution.finish();
-            return Err(if continuation.is_some() { Error::Trap(Trap::HostFunction(Box::new(error))) } else { error });
+            return Err(if continuation.is_some() { Error::HostFunction(Box::new(error)) } else { error });
         }
         // Complete through the same checked result path used by external callbacks.
         let function = Function { item: crate::StoreItem::new(self.execution.store.id(), addr), module_id };

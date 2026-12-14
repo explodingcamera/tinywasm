@@ -1,19 +1,19 @@
 use crate::{ParseError, Result};
 use core::fmt::Display;
 
-/// The input or parse-time expansion limit that was exceeded.
+/// The input or parse-time expansion limit that was exceeded
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseLimitKind {
-    /// Encoded module bytes.
+    /// Encoded module bytes
     ModuleBytes,
-    /// Materialized entries in one module section.
+    /// Entries in one module section after expansion
     SectionItems,
-    /// Parameters plus declared locals in one function.
+    /// Parameters plus declared locals in one function
     FunctionLocals,
-    /// Explicit targets in one `br_table`.
+    /// Explicit targets in one `br_table`
     BrTableTargets,
-    /// Elements in one `array.new_fixed`.
+    /// Elements in one `array.new_fixed`
     ArrayNewFixedElements,
 }
 
@@ -291,9 +291,11 @@ mod tests {
     #[cfg(parallel_parser)]
     #[test]
     fn limits_match_for_serial_and_parallel_lowering() {
+        use core::fmt::Write as _;
+
         let mut source = String::from("(module");
-        for _ in 0..9 {
-            source.push_str("(func ");
+        for value in 0..9 {
+            write!(source, "(func (result i32) v128.const i32x4 1 2 3 4 v128.not drop i32.const {value} ").unwrap();
             source.push_str(&"nop ".repeat(2048));
             source.push(')');
         }
@@ -306,10 +308,17 @@ mod tests {
             .with_max_function_locals(0)
             .with_max_br_table_targets(0)
             .with_max_array_new_fixed_elements(0);
-        for threads in [1, 4] {
-            let parser = Parser::new(ParserOptions::new().with_limits(limits).with_threads(threads));
-            assert!(parser.parse_module_bytes(&wasm).is_ok());
-            assert!(parser.parse_module_stream(Cursor::new(&wasm)).is_ok());
+        for validation in [false, true] {
+            if validation && !cfg!(feature = "validate") {
+                continue;
+            }
+            let options = ParserOptions::new().with_limits(limits).with_validation(validation);
+            let serial = Parser::new(options.clone().with_threads(1));
+            let expected = serial.parse_module_bytes(&wasm).unwrap();
+            assert!(serial.parse_module_stream(Cursor::new(&wasm)).unwrap() == expected);
+            let parallel = Parser::new(options.with_threads(4));
+            assert!(parallel.parse_module_bytes(&wasm).unwrap() == expected);
+            assert!(parallel.parse_module_stream(Cursor::new(&wasm)).unwrap() == expected);
         }
 
         let mut oversized = String::from("(module");

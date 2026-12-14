@@ -1,30 +1,47 @@
-# `tinywasm-cli`
+# <b>`tinywasm-cli`</b>
 
-The `tinywasm-cli` package installs the `tinywasm` binary for `tinywasm`. See [`tinywasm`](https://crates.io/crates/tinywasm) for the embedding API.
-It is recommended to use the library directly instead of the CLI.
+## Install
 
-The crate also exposes reusable helpers such as `tinywasm_cli::wast_runner::WastRunner` so workspace tests can drive the same WAST execution logic directly.
+Use nightly Rust for best performance:
+
+```sh
+cargo +nightly install tinywasm-cli@0.12.0-beta.2
+```
 
 ## Usage
 
-```bash
-$ cargo install tinywasm-cli --version 0.9.0 --bin tinywasm
-$ tinywasm --help
-$ tinywasm ./module.wasm
-$ tinywasm run --invoke add ./module.wasm 1 2
-$ tinywasm compile ./module.wat -o ./module.twasm
-$ tinywasm dump ./module.twasm
-$ tinywasm inspect ./module.wasm
-$ tinywasm wast ./spec-tests/address.wast
+```sh
+tinywasm inspect add.wasm
+tinywasm run --invoke add add.wasm 2 3
+tinywasm run app.wasm -- arg1 arg2
+
+# Run CPython with WASI from an empty directory
+curl -fsSL https://github.com/brettcannon/cpython-wasi-build/releases/download/v3.15.2/python-3.15.2-wasi_sdk-33.zip | bsdtar -xf -
+tinywasm run --dir "$PWD/lib::/lib" --env PYTHONHOME=/ python.wasm -- -B -c 'import sys; print(sys.platform)'
 ```
 
-Notes:
+WASI Preview 1 programs inherit standard input, output, and error. Use `--dir` to share host directories and `--env` to set guest environment variables.
 
-- `run`, `dump`, and `inspect` accept `.wasm`, `.wat`, and `.twasm` inputs.
-- Use `-` as the input path to read a module from stdin.
-- Without `--invoke`, `tinywasm` expects the module to have a start function or `_start` export.
-- `compile` writes TinyWasm's `twasm` archive format.
-- Function invocation arguments are parsed from the export signature, so `tinywasm run --invoke add ./module.wasm 1 2` works without repeating Wasm types on the command line.
-- `inspect` uses ANSI colors automatically when writing to a terminal; set `NO_COLOR=1` to disable them.
-- Stack flags support both fixed sizes like `--value-stack-size 4096` and dynamic sizes like `--value-stack-dynamic 1024:8192`.
-- `wast` is a separate command for WebAssembly spec scripts and accepts files or folders containing `.wast` files.
+## Commands
+
+```text
+# Execute a WebAssembly module or call an exported function.
+tinywasm run [--invoke EXPORT] [--dir HOST[::GUEST]]... [--env NAME=VALUE]... MODULE [ARG...]
+
+# Compile a module to a .twasm archive.
+tinywasm compile [-o OUTPUT | --output OUTPUT] [-f | --force] INPUT
+
+# List a module's imports and exports.
+tinywasm inspect MODULE
+
+# Show the module's TinyWasm bytecode.
+tinywasm dump MODULE
+
+# Generate shell completions.
+tinywasm completion SHELL
+
+# Run WebAssembly spec scripts.
+tinywasm wast [--fuel UNITS] PATH...
+```
+
+The `wast` command requires the `wast` Cargo feature. Global options are `--log-level LEVEL`, `-h` / `--help`, and `-V` / `--version`. Run `tinywasm <command> --help` for details.

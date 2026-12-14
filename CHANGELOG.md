@@ -7,21 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `Function::call_resumable_with_host_calls` and `HostExecution` for externally serviced host calls,
-  with checked results, rooted arguments, and access to the calling module's context, behind the
-  opt-in `external-host-calls` feature.
-- Experimental numeric C continuations in `wasm_ext.h`, with a shared WAMR fixture and
-  disabled-feature linked-artifact measurements. The shared fixtures also exercise guest GC
-  and SIMD across suspension, cancellation and indirect host calls.
-
-## [0.12.0-beta.0] - 2026-11-01
-
-Preliminary x86-64 benchmarks show around a 20% performance improvement over 0.11.0 on nightly, depending on the workload.
+This release introduces accumulator registers and improves both instruction dispatch and memory access. On an AMD Ryzen 7 5800X with Rust nightly, tail calls, and SIMD, CoreMark scored 68% higher and execution benchmarks took 42% less time on average compared with 0.11.0.
 
 ### Breaking Changes
 
+- Simplified and renamed trap variants, and moved host callback errors to `Error::HostFunction`, preserving their sources.
 - Renamed the `simd-x86` Cargo feature to `simd-intrinsics`.
 - Enabled `nightly` and `simd-intrinsics` by default. `full` is unchanged.
 - Removed `resume_with_time_budget`. Use `resume_with_fuel` and application-managed deadlines.
@@ -30,6 +20,7 @@ Preliminary x86-64 benchmarks show around a 20% performance improvement over 0.1
 
 ### Added
 
+- Added compact error diagnostics when the `debug` feature is disabled.
 - Added initial WebAssembly threads support, including atomic wait/notify and cross-store shared memory with `MemoryShared`.
 - Added an experimental C API in `tinywasm-c-api`.
 - Added new `Memory::data` and `Memory::data_mut` methods for direct access to linear memory.
@@ -38,6 +29,13 @@ Preliminary x86-64 benchmarks show around a 20% performance improvement over 0.1
 - Added `ParserOptions::with_checkpoint_interval` to configure how often execution checks its fuel budget.
 - Added `nightly` to enable all supported nightly optimizations, with automatic compiler capability detection.
 - Added nightly float intrinsics and portable Wasm math for `no_std`, removing the `libm` dependency.
+- Added automatic WASI Preview 1 support to the CLI, with `--dir` for directory access and `--env` for guest environment variables.
+- `Function::call_resumable_with_host_calls` and `HostExecution` for externally serviced host calls,
+  with checked results, rooted arguments, and access to the calling module's context, behind the
+  opt-in `external-host-calls` feature.
+- Experimental numeric C continuations in `wasm_ext.h`, with a shared WAMR fixture and
+  disabled-feature linked-artifact measurements. The shared fixtures also exercise guest GC
+  and SIMD across suspension, cancellation and indirect host calls.
 
 ### Fixed
 

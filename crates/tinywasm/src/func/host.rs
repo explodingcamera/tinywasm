@@ -2,9 +2,10 @@ use alloc::{boxed::Box, vec::Vec};
 use tinywasm_types::{FuncType, ModuleInstanceId, TypeAddr, WasmType};
 
 use super::{FromWasmValues, FuncContext, IntoWasmValues};
+use crate::interpreter::ScalarValues;
 use crate::shared::StoreShared;
 use crate::store::FuncValueTypes;
-use crate::{Function, Result, Store, Trap, WasmValue};
+use crate::{Function, Result, Store, WasmValue};
 
 /// Trait bounds required for a host callback in the current build mode.
 #[doc(hidden)]
@@ -66,7 +67,10 @@ impl HostFunction {
         {
             let expected = store.state.get_canonical_func_type(type_addr);
             if results.len() != expected.results().len() {
-                return Err(crate::Error::other("host result buffer has the wrong length"));
+                return Err(crate::Error::ResultCountMismatch {
+                    expected: expected.results().len(),
+                    actual: results.len(),
+                });
             }
             for (result, ty) in results.iter_mut().zip(expected.results()) {
                 *result = match ty {
@@ -77,7 +81,7 @@ impl HostFunction {
         }
         match &self.0.callback {
             HostCallback::Untyped(func) => func(FuncContext { store, module_id }, args, results)?,
-            HostCallback::Typed(func) => func.call(FuncContext { store, module_id }, args, results)?,
+            HostCallback::Typed(func) => func.call_values(FuncContext { store, module_id }, args, results)?,
         }
         let expected = store.state.get_canonical_func_type(type_addr);
         if !results.iter().zip(expected.results()).all(|(value, &ty)| store.value_matches_type(value, ty)) {
@@ -89,7 +93,7 @@ impl HostFunction {
         Ok(())
     }
 
-    /// Returns the allocation-free typed callback when one is available.
+    /// Returns the typed callback, which does not require a scratch value buffer.
     pub(crate) fn typed_callback(&self) -> Option<&dyn TypedHostCallback> {
         match &self.0.callback {
             HostCallback::Untyped(_) => None,
@@ -97,37 +101,32 @@ impl HostFunction {
         }
     }
 
-    /// Calls from Wasm using arguments on the store's restored value stack.
-    pub(crate) fn call_stack(
+    /// Calls using the store's argument/result codec.
+    pub(crate) fn call(
         &self,
         store: &mut Store,
         module_id: ModuleInstanceId,
         type_addr: TypeAddr,
-    ) -> Result<(), Trap> {
+        arguments: ScalarValues,
+    ) -> Result<ScalarValues> {
         if let Some(callback) = self.typed_callback() {
-            return cold_err!(callback.call_stack(store, module_id, type_addr))
-                .map_err(|error| Trap::HostFunction(Box::new(error)));
+            return cold_err!(callback.call(store, module_id, type_addr, arguments))
+                .map_err(|error| crate::Error::HostFunction(Box::new(error)));
         }
-
         let ty = store.state.get_canonical_func_type(type_addr);
         let (param_count, result_count) = (ty.params().len(), ty.results().len());
-        let base = store.value_stack.base_before(ty.params().iter().collect());
-        store
-            .with_scratch_values(param_count + result_count, |store, values| {
-                let host_values = store.stack_value_iter(type_addr, FuncValueTypes::Params, base)?;
-                for (slot, value) in values[..param_count].iter_mut().zip(host_values) {
-                    *slot = value;
-                }
-                store.value_stack.truncate_to_base(base);
-                let (params, results) = values.split_at_mut(param_count);
-                self.call_values(store, module_id, type_addr, params, results)
-                    .map_err(|error| crate::Error::Trap(Trap::HostFunction(Box::new(error))))?;
-                store.push_wasm_values(results)
-            })
-            .map_err(|error| match error {
-                crate::Error::Trap(trap) => trap,
-                other => Trap::HostFunction(Box::new(other)),
-            })
+        let base = store.call_parameter_base(type_addr);
+        store.with_scratch_values(param_count + result_count, |store, values| {
+            let host_values = store.call_value_iter(type_addr, FuncValueTypes::Params, base, Some(arguments))?;
+            for (slot, value) in values[..param_count].iter_mut().zip(host_values) {
+                *slot = value;
+            }
+            store.value_stack.truncate_to_base(base);
+            let (params, results) = values.split_at_mut(param_count);
+            self.call_values(store, module_id, type_addr, params, results)
+                .map_err(|error| crate::Error::HostFunction(Box::new(error)))?;
+            store.push_call_values::<true, true>(type_addr, results.iter().cloned(), base)
+        })
     }
 
     /// Create a directly callable, store-owned function from this definition.
@@ -275,10 +274,18 @@ type UntypedHostCallback = dyn Fn(FuncContext<'_>, &[WasmValue], &mut [WasmValue
 #[cfg(feature = "send")]
 type UntypedHostCallback = dyn Fn(FuncContext<'_>, &[WasmValue], &mut [WasmValue]) -> Result<()> + Send + Sync;
 
-/// Typed callback entry points with the build mode's thread-safety bounds.
+/// Typed callback with store-codec and native-buffer entry points.
 pub(crate) trait TypedHostCallback: HostFunctionCallback {
-    fn call(&self, ctx: FuncContext<'_>, args: &[WasmValue], results: &mut [WasmValue]) -> Result<()>;
-    fn call_stack(&self, store: &mut Store, module_id: ModuleInstanceId, type_addr: TypeAddr) -> Result<()>;
+    /// Adapts native argument/result buffers without using the interpreter stack.
+    fn call_values(&self, ctx: FuncContext<'_>, args: &[WasmValue], results: &mut [WasmValue]) -> Result<()>;
+    /// Decodes arguments, invokes the callback, and encodes results with the store codec.
+    fn call(
+        &self,
+        store: &mut Store,
+        module_id: ModuleInstanceId,
+        type_addr: TypeAddr,
+        arguments: ScalarValues,
+    ) -> Result<ScalarValues>;
 }
 
 struct TypedHostCallbackImpl<F, P, R> {
@@ -292,7 +299,7 @@ where
     P: FromWasmValues,
     R: IntoWasmValues,
 {
-    fn call(&self, ctx: FuncContext<'_>, args: &[WasmValue], results: &mut [WasmValue]) -> Result<()> {
+    fn call_values(&self, ctx: FuncContext<'_>, args: &[WasmValue], results: &mut [WasmValue]) -> Result<()> {
         let mut values = args.iter().cloned();
         let params = cold_err!(P::from_wasm_values(&mut values))?;
         let mut values = (self.func)(ctx, params)?.into_wasm_values();
@@ -305,16 +312,21 @@ where
         Ok(())
     }
 
-    fn call_stack(&self, store: &mut Store, module_id: ModuleInstanceId, type_addr: TypeAddr) -> Result<()> {
-        // Canonicalizing reference types does not change their physical parameter lanes.
-        let base = store.value_stack.base_before(P::WASM_TYPES.iter().collect());
+    fn call(
+        &self,
+        store: &mut Store,
+        module_id: ModuleInstanceId,
+        type_addr: TypeAddr,
+        arguments: ScalarValues,
+    ) -> Result<ScalarValues> {
+        let base = store.call_parameter_base(type_addr);
         let params = {
-            let mut values = store.stack_value_iter(type_addr, FuncValueTypes::Params, base)?;
+            let mut values = store.call_value_iter(type_addr, FuncValueTypes::Params, base, Some(arguments))?;
             cold_err!(P::from_wasm_values(&mut values))
         };
         store.value_stack.truncate_to_base(base);
         let result = cold_err!((self.func)(FuncContext { store, module_id }, params?))?;
-        store.push_typed_values::<true>(type_addr, result.into_wasm_values(), base)
+        store.push_call_values::<true, true>(type_addr, result.into_wasm_values(), base)
     }
 }
 
@@ -328,7 +340,7 @@ impl core::fmt::Debug for HostFunction {
 #[cfg(all(test, feature = "parser"))]
 mod tests {
     use super::*;
-    use crate::{Error, Imports, ModuleInstance};
+    use crate::{Error, Imports, ModuleInstance, Trap};
 
     #[test]
     fn wasm_callback_errors_are_wrapped() {
@@ -350,9 +362,9 @@ mod tests {
                 imports.define("env", "fail", host);
                 let instance = ModuleInstance::instantiate(&mut store, &module, Some(&imports)).unwrap();
                 let function = instance.func::<(), ()>(&store, "run").unwrap();
-                let Error::Trap(Trap::HostFunction(cause)) = function.call(&mut store, ()).unwrap_err() else {
-                    panic!("callback errors must remain host-function traps");
-                };
+                let error = function.call(&mut store, ()).unwrap_err();
+                assert!(matches!(error, Error::HostFunction(_)));
+                let cause = core::error::Error::source(&error).expect("host callback error source");
                 assert!(matches!(cause.downcast_ref::<Error>(), Some(Error::Trap(Trap::Unreachable))));
             }
         }

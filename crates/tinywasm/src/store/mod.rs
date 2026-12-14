@@ -1,17 +1,20 @@
+use alloc::vec::Vec;
 #[cfg(feature = "state")]
-use alloc::collections::BTreeMap;
-use alloc::{boxed::Box, format, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap};
 #[cfg(feature = "state")]
 use core::any::{Any, TypeId};
 use core::hint::cold_path;
+use core::ops::Range;
 use tinywasm_types::*;
 
 use crate::func::{FromWasmValues, HostFunction};
+use crate::instance::ModuleAddresses;
 use crate::interpreter::stack::{CallStack, StackBase, ValueStack};
-use crate::interpreter::{RuntimeValue, ValueRef};
+use crate::interpreter::{RuntimeValue, ScalarValues, ValueRef};
 use crate::reference::{ReferentKind, RootedItem, StoreId, StoredRef};
-use crate::{Engine, Error, ExnRef, FuncRef, ModuleInstance, RefValue, Result, Trap, WasmValue};
+use crate::{Engine, Error, ExnRef, FuncRef, ModuleInstance, RefValue, Result, Trap, UnwrapExt, WasmValue};
 
+mod call_values;
 mod const_expr;
 mod data;
 mod element;
@@ -27,15 +30,13 @@ mod types;
 // The high bit selects shared storage. MemAddr::MAX is reserved for modules without a first memory.
 pub(crate) const SHARED_MEM_BIT: MemAddr = 1 << 31;
 
+pub(crate) use call_values::FuncValueTypes;
 use const_expr::eval_const;
-pub(crate) use gc::{GcObjectKind, data_range, decode_data, default_value, pop_value, push_value};
-pub(crate) use memory::{MemValue, MemoryInstance};
+pub(crate) use gc::{GcObject, Handle as GcHandle, data_values, default_value, pop_value, push_value};
+pub(crate) use memory::{MemValue, MemoryInstance, MemoryStorage, memory_oob};
 #[cfg(feature = "std")]
 pub use memory::{MemoryShared, MemorySharedGuard};
 pub(crate) use state::State;
-pub(crate) use state::with_memory;
-#[cfg(feature = "std")]
-pub(crate) use state::with_shared_memory;
 pub(crate) use types::{canonicalize_ref_type, canonicalize_value_type};
 pub(crate) use {data::*, element::*, function::*, global::*, table::*, tag::*};
 
@@ -180,51 +181,6 @@ pub(crate) struct Code {
     pub(crate) instances: Vec<ModuleInstance>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum FuncValueTypes {
-    Params,
-    Results,
-}
-
-pub(crate) struct StackValueIter<'a> {
-    store: &'a mut Store,
-    type_addr: TypeAddr,
-    types: FuncValueTypes,
-    index: StackBase,
-    position: usize,
-    len: usize,
-}
-
-impl Iterator for StackValueIter<'_> {
-    type Item = WasmValue;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.position == self.len {
-            return None;
-        }
-        let ty = {
-            let func_ty = self.store.state.get_canonical_func_type(self.type_addr);
-            match self.types {
-                FuncValueTypes::Params => func_ty.params()[self.position],
-                FuncValueTypes::Results => func_ty.results()[self.position],
-            }
-        };
-        self.position += 1;
-        Some(
-            self.store
-                .stack_value(ty, &mut self.index)
-                .unwrap_or_else(|_| unreachable!("invalid internal value at a typed host boundary")),
-        )
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.len - self.position;
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for StackValueIter<'_> {}
-
 #[cfg(feature = "debug")]
 impl core::fmt::Debug for Store {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -339,9 +295,7 @@ impl Store {
     }
 
     pub(crate) fn root_exception(&mut self, value: ValueRef) -> Result<ExnRef> {
-        if !matches!(self.state.gc.get(value).map(|object| object.kind), Some(gc::GcObjectKind::Exception(_))) {
-            return Err(Trap::InvalidReference.into());
-        }
+        self.state.gc.get(value).ok_or(Trap::InvalidReference)?.exception_tag()?;
         self.root_reference(value, ReferentKind::Exception)
     }
 
@@ -378,13 +332,11 @@ impl Store {
         } else if value.is_host_any() {
             ReferentKind::HostExtern
         } else {
-            match self.state.gc.get(value).map(|object| object.kind) {
-                Some(gc::GcObjectKind::Composite(type_addr)) => match &self.state.get_type(type_addr).composite {
-                    CompositeType::Struct(_) => ReferentKind::Struct,
-                    CompositeType::Array(_) => ReferentKind::Array,
-                    CompositeType::Func(_) => return Err(Trap::InvalidReference.into()),
-                },
-                _ => return Err(Trap::InvalidReference.into()),
+            let type_addr = self.state.gc.get(value).ok_or(Trap::InvalidReference)?.composite_type()?;
+            match &self.state.get_type(type_addr).composite {
+                CompositeType::Struct(_) => ReferentKind::Struct,
+                CompositeType::Array(_) => ReferentKind::Array,
+                CompositeType::Func(_) => return Err(Trap::InvalidReference.into()),
             }
         };
         if ty.is_extern() {
@@ -395,58 +347,48 @@ impl Store {
     }
 
     #[inline(always)]
-    fn stack_value(&mut self, ty: WasmType, index: &mut StackBase) -> Result<WasmValue> {
-        Ok(match ty {
-            WasmType::I32 => {
-                let value = *self.value_stack.stack_32.get(index.s32 as usize);
-                index.s32 += 1;
-                WasmValue::I32(value as i32)
+    fn stack_value(
+        &mut self,
+        ty: WasmType,
+        index: &mut StackBase,
+        tops: Option<(StackBase, ScalarValues)>,
+    ) -> Result<WasmValue> {
+        let value = match ty {
+            WasmType::I32 | WasmType::F32 | WasmType::Ref(_) => {
+                let bits = if let Some((end, scalars)) = tops
+                    && index.s32 == end.s32
+                {
+                    scalars.acc32
+                } else {
+                    let value = *self.value_stack.stack_32.get(index.s32 as usize);
+                    index.s32 += 1;
+                    value
+                };
+                if matches!(ty, WasmType::Ref(_)) {
+                    RuntimeValue::ValueRef(ValueRef::from_raw(bits))
+                } else {
+                    RuntimeValue::Value32(bits)
+                }
             }
-            WasmType::F32 => {
-                let value = *self.value_stack.stack_32.get(index.s32 as usize);
-                index.s32 += 1;
-                WasmValue::F32(f32::from_bits(value))
-            }
-            WasmType::I64 => {
-                let value = *self.value_stack.stack_64.get(index.s64 as usize);
-                index.s64 += 1;
-                WasmValue::I64(value as i64)
-            }
-            WasmType::F64 => {
-                let value = *self.value_stack.stack_64.get(index.s64 as usize);
-                index.s64 += 1;
-                WasmValue::F64(f64::from_bits(value))
+            WasmType::I64 | WasmType::F64 => {
+                let bits = if let Some((end, scalars)) = tops
+                    && index.s64 == end.s64
+                {
+                    scalars.acc64
+                } else {
+                    let value = *self.value_stack.stack_64.get(index.s64 as usize);
+                    index.s64 += 1;
+                    value
+                };
+                RuntimeValue::Value64(bits)
             }
             WasmType::V128 => {
                 let value = *self.value_stack.stack_128.get(index.s128 as usize);
                 index.s128 += 1;
-                WasmValue::V128(value.0)
+                RuntimeValue::Value128(value)
             }
-            WasmType::Ref(ty) => {
-                let value = ValueRef::from_raw(*self.value_stack.stack_32.get(index.s32 as usize));
-                index.s32 += 1;
-                WasmValue::Ref(self.decode_ref(value, ty)?)
-            }
-        })
-    }
-
-    pub(crate) fn stack_value_iter(
-        &mut self,
-        type_addr: TypeAddr,
-        types: FuncValueTypes,
-        index: StackBase,
-    ) -> Result<StackValueIter<'_>, Trap> {
-        let canonical = self.state.get_canonical_func_type(type_addr);
-        let canonical = match types {
-            FuncValueTypes::Params => canonical.params(),
-            FuncValueTypes::Results => canonical.results(),
         };
-        let len = canonical.len();
-        let reference_count = canonical.iter().filter(|ty| matches!(ty, WasmType::Ref(_))).count();
-        if reference_count != 0 {
-            self.state.roots.reserve(reference_count)?;
-        }
-        Ok(StackValueIter { store: self, type_addr, types, index, position: 0, len })
+        value.into_wasm(self, ty)
     }
 
     pub(crate) fn push_wasm_values(&mut self, values: &[WasmValue]) -> Result<()> {
@@ -463,14 +405,14 @@ impl Store {
             (types.len(), types.iter().collect())
         };
         if result_count != results.len() {
-            return Err(Error::other("result buffer has the wrong length"));
+            return Err(Error::ResultCountMismatch { expected: result_count, actual: results.len() });
         }
         let base = self.value_stack.base_before(result_counts);
         let result = (|| {
             let mut index = base;
             for (position, result) in results.iter_mut().enumerate() {
                 let ty = self.state.get_canonical_func_type(type_addr).results()[position];
-                *result = self.stack_value(ty, &mut index)?;
+                *result = self.stack_value(ty, &mut index, None)?;
             }
             Ok(())
         })();
@@ -529,43 +471,12 @@ impl Store {
     /// Marks the store as executing until the returned guard drops, including during unwinding.
     pub(crate) fn enter_execution(&mut self) -> Result<Execution<'_>> {
         if self.execution_active {
-            return Err(Trap::Other(
+            return Err(Error::other(
                 "cannot call a function while another invocation is active; use FuncContext::call from host functions",
-            )
-            .into());
+            ));
         }
         self.execution_active = true;
         Ok(Execution { store: self })
-    }
-
-    /// Validates and pushes typed parameters or results onto the value stack.
-    pub(crate) fn push_typed_values<const RESULTS: bool>(
-        &mut self,
-        type_addr: TypeAddr,
-        values: impl Iterator<Item = WasmValue>,
-        stack_base: StackBase,
-    ) -> Result<()> {
-        let result: Result<()> = (|| {
-            let ty = self.state.get_canonical_func_type(type_addr);
-            let expected = if RESULTS { ty.results() } else { ty.params() };
-            let mut values = values;
-            for &ty in expected {
-                let value = values.next().ok_or_else(|| Error::other("not enough typed function values"))?;
-                let internal = value.to_runtime(self)?;
-                if !self.value_matches_type(&value, ty) {
-                    return Err(Error::other("typed function value does not match its signature"));
-                }
-                self.value_stack.push_dyn(internal)?;
-            }
-            if values.next().is_some() {
-                return Err(Error::other("too many typed function values"));
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.value_stack.truncate_to_base(stack_base);
-        }
-        result
     }
 
     /// Reads typed results from the value stack and restores its previous base.
@@ -575,7 +486,7 @@ impl Store {
         type_addr: TypeAddr,
         stack_base: StackBase,
     ) -> Result<R> {
-        let mut values = cold_err!(self.stack_value_iter(type_addr, FuncValueTypes::Results, stack_base))?;
+        let mut values = cold_err!(self.call_value_iter(type_addr, FuncValueTypes::Results, stack_base, None))?;
         let result = cold_err!(R::from_wasm_values(&mut values));
         self.value_stack.truncate_to_base(stack_base);
         result
@@ -589,7 +500,7 @@ impl Store {
         #[cfg(feature = "diagnostics")] first_index: u32,
         module_type_idxs: &[TypeAddr],
         type_addrs: &[TypeAddr],
-    ) -> impl ExactSizeIterator<Item = FuncAddr> {
+    ) -> Range<FuncAddr> {
         debug_assert_eq!(funcs.len(), module_type_idxs.len());
         let funcs =
             funcs.iter().cloned().zip(module_type_idxs).map(|(func, &type_idx)| (type_addrs[type_idx as usize], func));
@@ -602,15 +513,11 @@ impl Store {
     }
 
     /// Add tags to the store, returning their addresses in the store.
-    pub(crate) fn init_tags(
-        &mut self,
-        tags: &[TagType],
-        type_addrs: &[TypeAddr],
-    ) -> impl ExactSizeIterator<Item = TagAddr> {
-        let start = self.state.tags.len() as TagAddr;
+    pub(crate) fn init_tags(&mut self, tags: &[TagType], type_addrs: &[TypeAddr]) -> Range<TagAddr> {
+        let addresses = contiguous_addresses(self.state.tags.len(), tags.len());
         self.state.tags.reserve_exact(tags.len());
         self.state.tags.extend(tags.iter().map(|tag| TagInstance { type_addr: type_addrs[tag.type_idx as usize] }));
-        start..start + tags.len() as TagAddr
+        addresses
     }
 
     /// Add tables to the store, returning their addresses in the store
@@ -618,10 +525,10 @@ impl Store {
         &mut self,
         tables: &[TableDefinition],
         global_addrs: &[GlobalAddr],
-        func_addrs: &[FuncAddr],
+        func_addrs: &ModuleAddresses,
         type_addrs: &[TypeAddr],
-    ) -> Result<impl ExactSizeIterator<Item = TableAddr>> {
-        let start = self.state.tables.len() as TableAddr;
+    ) -> Result<Range<TableAddr>> {
+        let addresses = contiguous_addresses(self.state.tables.len(), tables.len());
         let limiter = self.engine.config().resource_limiter.clone();
         self.state.tables.reserve_exact(tables.len());
         for table in tables {
@@ -639,42 +546,7 @@ impl Store {
             };
             self.state.tables.push(TableInstance::new(ty, init, limiter.as_deref())?);
         }
-        Ok(start..start + tables.len() as TableAddr)
-    }
-
-    /// Add memories to the store, returning their addresses in the store
-    pub(crate) fn init_memories(
-        &mut self,
-        memories: &[MemoryType],
-        init: impl Fn(MemoryType) -> Result<MemoryInstance>,
-    ) -> Result<impl ExactSizeIterator<Item = MemAddr>> {
-        let mut addresses = Vec::with_capacity(memories.len());
-        for &ty in memories {
-            let instance = cold_err!(init(ty))?;
-            if ty.shared() {
-                #[cfg(feature = "std")]
-                {
-                    let index = MemAddr::try_from(self.state.shared_memories.len())
-                        .map_err(|_| Error::UnsupportedFeature("too many shared memories"))?;
-                    if index >= SHARED_MEM_BIT - 1 {
-                        return Err(Error::UnsupportedFeature("too many shared memories"));
-                    }
-                    self.state.shared_memories.push(MemoryShared::from_instance(instance));
-                    addresses.push(index | SHARED_MEM_BIT);
-                }
-                #[cfg(not(feature = "std"))]
-                unreachable!("shared memory instantiation requires std");
-            } else {
-                let index = MemAddr::try_from(self.state.memories.len())
-                    .map_err(|_| Error::UnsupportedFeature("too many memories"))?;
-                if index >= SHARED_MEM_BIT {
-                    return Err(Error::UnsupportedFeature("too many memories"));
-                }
-                self.state.memories.push(instance);
-                addresses.push(index);
-            }
-        }
-        Ok(addresses.into_iter())
+        Ok(addresses)
     }
 
     /// Add globals to the store, returning their addresses in the store
@@ -682,7 +554,7 @@ impl Store {
         &mut self,
         out: &mut Vec<Addr>,
         globals: &[Global],
-        func_addrs: &[FuncAddr],
+        func_addrs: &ModuleAddresses,
         type_addrs: &[TypeAddr],
     ) -> Result<()> {
         self.state.globals.reserve(globals);
@@ -699,7 +571,7 @@ impl Store {
         &mut self,
         item: &ElementItem,
         globals: &[Addr],
-        funcs: &[FuncAddr],
+        funcs: &ModuleAddresses,
         type_addrs: &[TypeAddr],
     ) -> Result<ValueRef> {
         match item {
@@ -707,15 +579,16 @@ impl Store {
                 RuntimeValue::ValueRef(value) => Ok(value),
                 other => {
                     cold_path();
-                    Err(Error::Other(format!("expected ref type, got {other:?}")))
+                    Err(Error::Other(error_message!("expected ref type" | "expected ref type, got {:?}", other)))
                 }
             },
-            ElementItem::Func(addr) => match funcs.get(*addr as usize) {
-                Some(func_addr) => Ok(ValueRef::from_category_addr(*func_addr)),
+            ElementItem::Func(addr) => match funcs.get(*addr) {
+                Some(func_addr) => Ok(ValueRef::from_category_addr(func_addr)),
                 None => {
                     cold_path();
-                    Err(Error::Other(format!(
-                        "function {addr} not found. This should have been caught by the validator"
+                    Err(Error::Other(error_message!(
+                        "function not found"
+                            | "function {addr} not found. This should have been caught by the validator"
                     )))
                 }
             },
@@ -725,15 +598,14 @@ impl Store {
     /// Allocates all element segments before applying initialization effects.
     pub(crate) fn alloc_elements(
         &mut self,
-        func_addrs: &[FuncAddr],
+        func_addrs: &ModuleAddresses,
         global_addrs: &[Addr],
         elements: &[Element],
         type_addrs: &[TypeAddr],
-    ) -> Result<Box<[ElemAddr]>> {
-        let elem_count = self.state.elements.len();
-        let mut elem_addrs = Vec::with_capacity(elements.len());
+    ) -> Result<Range<ElemAddr>> {
+        let addresses = contiguous_addresses(self.state.elements.len(), elements.len());
         self.state.elements.reserve_exact(elements.len());
-        for (i, element) in elements.iter().enumerate() {
+        for element in elements {
             let elem_addr = self.state.elements.len();
             self.state.elements.push(ElementInstance {
                 items: Some(Vec::with_capacity(element.items.len())),
@@ -743,23 +615,22 @@ impl Store {
                 let value = self.elem_value(item, global_addrs, func_addrs, type_addrs)?;
                 self.state.elements[elem_addr].items.as_mut().unwrap().push(value);
             }
-            elem_addrs.push((i + elem_count) as ElemAddr);
         }
-        Ok(elem_addrs.into_boxed_slice())
+        Ok(addresses)
     }
 
     /// Applies element initialization effects in segment order.
     pub(crate) fn init_elements(
         &mut self,
-        table_addrs: &[TableAddr],
-        func_addrs: &[FuncAddr],
+        table_addrs: &ModuleAddresses,
+        func_addrs: &ModuleAddresses,
         global_addrs: &[Addr],
         elements: &[Element],
         type_addrs: &[TypeAddr],
-        elem_addrs: &[ElemAddr],
+        elem_start: ElemAddr,
     ) -> Result<()> {
         for (i, element) in elements.iter().enumerate() {
-            let elem_addr = elem_addrs[i] as usize;
+            let elem_addr = elem_start as usize + i;
             match &element.kind {
                 // doesn't need to be initialized, can be initialized lazily using the `table.init` instruction
                 ElementKind::Passive => {}
@@ -772,24 +643,27 @@ impl Store {
                     let offset = match eval_const(&mut self.state, offset, global_addrs, func_addrs, type_addrs)? {
                         RuntimeValue::Value32(value) => u64::from(value),
                         RuntimeValue::Value64(value) => value,
-                        other => return Err(Error::Other(format!("expected i32 or i64, got {other:?}"))),
+                        other => {
+                            return Err(Error::Other(error_message!(
+                                "expected i32 or i64" | "expected i32 or i64, got {:?}",
+                                other
+                            )));
+                        }
                     };
-                    let table_addr = table_addrs
-                        .get(*table as usize)
-                        .copied()
-                        .ok_or_else(|| Error::Other(format!("table {table} not found for element {i}")))?;
+                    let table_addr = table_addrs.get(*table).ok_or_else(|| {
+                        Error::Other(error_message!(
+                            "table not found for element" | "table {table} not found for element {i}"
+                        ))
+                    })?;
 
-                    let Some(table) = self.state.tables.get_mut(table_addr as usize) else {
-                        return Err(Error::Other(format!("table {table} not found for element {i}")));
-                    };
+                    if self.state.tables.get(table_addr as usize).is_none() {
+                        return Err(Error::Other(error_message!(
+                            "table not found for element" | "table {table} not found for element {i}"
+                        )));
+                    }
 
                     let Ok(offset) = usize::try_from(offset) else {
-                        return Err(Trap::TableOutOfBounds {
-                            offset: usize::MAX,
-                            len: self.state.elements[elem_addr].items.as_ref().unwrap().len(),
-                            max: table.size(),
-                        }
-                        .into());
+                        return Err(Trap::TableOutOfBounds.into());
                     };
 
                     let State { elements, tables, .. } = &mut self.state;
@@ -806,12 +680,26 @@ impl Store {
         Ok(())
     }
 
-    /// Allocates all data segments before applying initialization effects.
-    pub(crate) fn alloc_data(&mut self, data: &[Data]) -> Box<[DataAddr]> {
-        let start = self.state.data.len() as DataAddr;
+    /// Allocates data slots and retains passive segments before initialization.
+    pub(crate) fn alloc_data(&mut self, data: &[Data]) -> Range<DataAddr> {
+        let addresses = contiguous_addresses(self.state.data.len(), data.len());
         self.state.data.reserve_exact(data.len());
-        self.state.data.extend(data.iter().map(|data| DataInstance { data: Some(data.data.clone()) }));
-        (start..start + data.len() as DataAddr).collect()
+        self.state.data.extend(
+            data.iter()
+                .map(|data| DataInstance { data: matches!(data.kind, DataKind::Passive).then(|| data.data.clone()) }),
+        );
+        addresses
+    }
+
+    /// Retains the active segments that were never applied if instantiation traps.
+    #[cold]
+    pub(crate) fn retain_pending_active_data(&mut self, data: &[Data], start: DataAddr) {
+        let instances = &mut self.state.data[start as usize..][..data.len()];
+        for (data, instance) in data.iter().zip(instances) {
+            if matches!(data.kind, DataKind::Active { .. }) {
+                instance.data = Some(data.data.clone());
+            }
+        }
     }
 
     /// Applies data initialization effects in segment order.
@@ -819,32 +707,38 @@ impl Store {
         &mut self,
         mem_addrs: &[MemAddr],
         global_addrs: &[Addr],
-        func_addrs: &[FuncAddr],
+        func_addrs: &ModuleAddresses,
         data: &[Data],
         type_addrs: &[TypeAddr],
-        data_addrs: &[DataAddr],
+        data_start: DataAddr,
     ) -> Result<()> {
-        for (i, data) in data.iter().enumerate() {
-            match &data.kind {
-                tinywasm_types::DataKind::Active { mem: mem_addr, offset } => {
+        for (i, segment) in data.iter().enumerate() {
+            if let DataKind::Active { mem: mem_addr, offset } = &segment.kind {
+                let result = (|| {
                     let Some(mem_addr) = mem_addrs.get(*mem_addr as usize) else {
-                        return Err(Error::Other(format!("memory {mem_addr} not found for data segment {i}")));
+                        return Err(Error::Other(error_message!(
+                            "memory not found for data segment" | "memory {mem_addr} not found for data segment {i}"
+                        )));
                     };
 
                     let offset = match eval_const(&mut self.state, offset, global_addrs, func_addrs, type_addrs)? {
                         RuntimeValue::Value32(value) => u64::from(value),
                         RuntimeValue::Value64(value) => value,
-                        other => return Err(Error::Other(format!("expected i32 or i64, got {other:?}"))),
+                        other => {
+                            return Err(Error::Other(error_message!(
+                                "expected i32 or i64" | "expected i32 or i64, got {:?}",
+                                other
+                            )));
+                        }
                     };
                     let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-                    with_memory!(self.state, *mem_addr, |mem, kind| {
-                        mem.write_all(offset, &data.data)
-                            .ok_or_else(|| memory::memory_oob(offset, data.data.len(), mem.len()))
-                    })?;
-                    self.state.data[data_addrs[i] as usize].drop();
+                    Ok(self.state.with_memory(*mem_addr, |mem, _| mem.write_all(offset, &segment.data))?)
+                })();
+                if let Err(error) = result {
+                    self.retain_pending_active_data(&data[i..], data_start + i as DataAddr);
+                    return Err(error);
                 }
-                tinywasm_types::DataKind::Passive => {}
-            };
+            }
         }
 
         Ok(())
@@ -860,6 +754,12 @@ impl Store {
     pub(crate) fn get_func_type(&self, addr: FuncAddr) -> &FuncType {
         self.state.get_canonical_func_type(self.code.funcs.type_addr(addr))
     }
+}
+
+fn contiguous_addresses(start: usize, count: usize) -> Range<Addr> {
+    let start = Addr::try_from(start).expect("store address overflow");
+    let count = Addr::try_from(count).expect("store address overflow");
+    start..start.checked_add(count).expect("store address overflow")
 }
 
 /// Restores a store's execution state when a root call returns or unwinds.
@@ -884,5 +784,23 @@ impl core::ops::DerefMut for Execution<'_> {
 impl Drop for Execution<'_> {
     fn drop(&mut self) {
         self.store.execution_active = false;
+    }
+}
+
+#[cfg(all(test, feature = "state"))]
+mod tests {
+    use super::Store;
+
+    #[test]
+    fn stores_state_by_type() {
+        struct Counter(i32);
+        struct Label(&'static str);
+
+        let mut store = Store::default().with_state(Counter(1)).with_state(Label("first")).with_state(Counter(2));
+        assert_eq!(store.state::<Counter>().unwrap().0, 2);
+        assert_eq!(store.state::<Label>().unwrap().0, "first");
+
+        store.state_mut::<Counter>().unwrap().0 = 3;
+        assert_eq!(store.state::<Counter>().unwrap().0, 3);
     }
 }

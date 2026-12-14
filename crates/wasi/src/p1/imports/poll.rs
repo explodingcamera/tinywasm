@@ -88,7 +88,7 @@ pub(super) fn poll_oneoff(
     }
     let event_count = (bytes.len() / 32) as u32;
     memory.write(ctx.store_mut(), events_ptr, &bytes)?;
-    Ok(memory.write(ctx.store_mut(), result_ptr, &event_count.to_le_bytes()).map_or_else(|errno| errno, |()| SUCCESS))
+    Ok(Errno::from_result(memory.write(ctx.store_mut(), result_ptr, &event_count.to_le_bytes())))
 }
 
 fn clock_wait(ctx: &FuncContext<'_>, subscription: &[u8; 48]) -> WasiResult<u64> {
@@ -115,17 +115,17 @@ fn subscribe_fd(
     poll_targets: &mut Vec<PollTarget>,
 ) -> WasiResult<()> {
     let required_right = if event_type == 1 { RIGHT_FD_READ } else { RIGHT_FD_WRITE };
-    let descriptor = match state(ctx)?.descriptor(fd) {
+    let descriptor = state(ctx)?.descriptor(fd).and_then(|descriptor| {
+        descriptor.require_rights(required_right | RIGHT_POLL_FD_READWRITE)?;
+        Ok(descriptor)
+    });
+    let descriptor = match descriptor {
         Ok(descriptor) => descriptor,
         Err(errno) => {
             pending_events.push(PendingEvent::new(userdata, errno, event_type, 0, Readiness::Ready));
             return Ok(());
         }
     };
-    if let Err(errno) = descriptor.require_rights(required_right | RIGHT_POLL_FD_READWRITE) {
-        pending_events.push(PendingEvent::new(userdata, errno, event_type, 0, Readiness::Ready));
-        return Ok(());
-    }
     if let Resource::File(file) = &descriptor.resource {
         let available = if event_type == 1 {
             file.try_clone()

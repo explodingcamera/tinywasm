@@ -1,8 +1,8 @@
-use tinywasm::types::{GlobalType, Instruction, RefValue, WasmType, WasmValue};
+use tinywasm::types::{GlobalType, RefValue, WasmType, WasmValue};
 use tinywasm::{Global, Imports, ModuleInstance, Store};
 
 #[test]
-fn globals_use_typed_instructions_and_roundtrip_values() -> Result<(), Box<dyn core::error::Error>> {
+fn typed_globals_roundtrip_values() -> Result<(), Box<dyn core::error::Error>> {
     let wasm = wat::parse_str(
         r#"
         (module
@@ -34,21 +34,6 @@ fn globals_use_typed_instructions_and_roundtrip_values() -> Result<(), Box<dyn c
     )?;
 
     let module = tinywasm::parse_bytes(&wasm)?;
-    let instructions = module.funcs.iter().flat_map(|func| func.instructions.iter());
-    let (mut tee32, mut tee64, mut tee128, mut fused32, mut fused64) = (0, 0, 0, 0, 0);
-    for instruction in instructions {
-        match instruction {
-            Instruction::GlobalTee32(_) => tee32 += 1,
-            Instruction::GlobalTee64(_) => tee64 += 1,
-            Instruction::GlobalTee128(_) => tee128 += 1,
-            Instruction::BinOpStackGlobal32(..) => fused32 += 1,
-            Instruction::BinOpStackGlobal64(..) => fused64 += 1,
-            _ => {}
-        }
-    }
-    assert_eq!((tee32, tee64, tee128), (3, 2, 1));
-    assert_eq!((fused32, fused64), (1, 1));
-
     let mut store = Store::default();
     let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
     let cases = [

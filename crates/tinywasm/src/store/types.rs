@@ -143,25 +143,33 @@ impl Store {
                 }
             };
 
-            let mut canonical_group_start = 0;
             let mut matching_group = None;
-            for &canonical_group_len in &self.state.canonical_rec_group_lengths {
-                let canonical_group_len = canonical_group_len as usize;
-                if canonical_group_len == group_len
-                    && group.iter().zip(&self.state.canonical_types[canonical_group_start..]).all(|(ty, registered)| {
-                        subtypes_equal(
-                            ty,
-                            registered,
-                            module_group_start..module_group_end,
-                            canonical_group_start..canonical_group_start + canonical_group_len,
-                            |addr| resolve(addr, canonical_group_start),
+            if let [SubType { is_final: true, supertype: None, composite: CompositeType::Func(ty) }] = group
+                && !ty.params().iter().chain(ty.results()).any(|ty| matches!(ty, WasmType::Ref(ty) if ty.is_concrete()))
+            {
+                matching_group = self.find_final_func_type(ty);
+            } else {
+                let mut canonical_group_start = 0;
+                for &canonical_group_len in &self.state.canonical_rec_group_lengths {
+                    let canonical_group_len = canonical_group_len as usize;
+                    if canonical_group_len == group_len
+                        && group.iter().zip(&self.state.canonical_types[canonical_group_start..]).all(
+                            |(ty, registered)| {
+                                subtypes_equal(
+                                    ty,
+                                    registered,
+                                    module_group_start..module_group_end,
+                                    canonical_group_start..canonical_group_start + canonical_group_len,
+                                    |addr| resolve(addr, canonical_group_start),
+                                )
+                            },
                         )
-                    })
-                {
-                    matching_group = Some(canonical_group_start);
-                    break;
+                    {
+                        matching_group = Some(canonical_group_start);
+                        break;
+                    }
+                    canonical_group_start += canonical_group_len;
                 }
-                canonical_group_start += canonical_group_len;
             }
 
             let canonical_group_start = match matching_group {
@@ -186,7 +194,7 @@ impl Store {
         type_addrs.into_boxed_slice()
     }
 
-    pub(crate) fn register_host_type(&mut self, ty: &FuncType) -> TypeAddr {
+    fn find_final_func_type(&self, ty: &FuncType) -> Option<usize> {
         let mut group_start = 0usize;
         for &group_len in &self.state.canonical_rec_group_lengths {
             if group_len == 1
@@ -194,9 +202,16 @@ impl Store {
                 && self.state.canonical_types[group_start].supertype.is_none()
                 && self.state.canonical_types[group_start].as_func() == Some(ty)
             {
-                return group_start as TypeAddr;
+                return Some(group_start);
             }
             group_start += group_len as usize;
+        }
+        None
+    }
+
+    pub(crate) fn register_host_type(&mut self, ty: &FuncType) -> TypeAddr {
+        if let Some(addr) = self.find_final_func_type(ty) {
+            return addr as TypeAddr;
         }
         let addr = self.state.canonical_types.len();
         assert!(addr < (1 << 30), "too many canonical types");
