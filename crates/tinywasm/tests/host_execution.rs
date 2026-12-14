@@ -463,3 +463,77 @@ fn diagnostics_survive_nested_callbacks_and_guest_exception_unwinding() -> Resul
     assert_eq!(fault.frames[0].function, 1);
     Ok(())
 }
+
+// Several arguments and results per value lane, so both the stacked values and the lane
+// tops that calls keep in accumulators cross the pending call.
+const WIDE: &str = r#"(module
+  (type $wide (func (param i32 i64 i32 i64 v128) (result i64 i32 i64 i32 v128)))
+  (import "env" "wide" (func $wide (type $wide)))
+  (func $args (result i32 i64 i32 i64 v128)
+    i32.const 1 i64.const 2 i32.const 3 i64.const 4 v128.const i32x4 5 6 7 8)
+  ;; Combines the results in order, so a swapped or lost value changes the sum.
+  (func $sum (param i64 i32 i64 i32 v128) (result i64)
+    local.get 0
+    local.get 1 i64.extend_i32_u i64.const 10 i64.mul i64.add
+    local.get 2 i64.const 100 i64.mul i64.add
+    local.get 3 i64.extend_i32_u i64.const 1000 i64.mul i64.add
+    local.get 4 i32x4.extract_lane 3 i64.extend_i32_u i64.const 10000 i64.mul i64.add)
+  (func (export "run") (result i64) (local $sum i64)
+    i64.const 7 i32.const 9
+    call $args call $wide call $sum local.set $sum
+    i64.extend_i32_u i64.add local.get $sum i64.add)
+  (func (export "tail") (result i64 i32 i64 i32 v128)
+    call $args return_call $wide))"#;
+
+#[test]
+fn several_values_per_lane_cross_a_pending_call() -> Result<()> {
+    let mut imports = Imports::new();
+    use tinywasm::types::WasmType::{I32, I64, V128};
+    let wide = tinywasm::types::FuncType::new(&[I32, I64, I32, I64, V128], &[I64, I32, I64, I32, V128]);
+    imports.define("env", "wide", HostFunction::from_untyped(&wide, |_, _, _| unreachable!("completed externally")));
+    let module = tinywasm::parse_bytes(&wat::parse_str(WIDE).unwrap())?;
+    let mut store = Store::default();
+    let instance = ModuleInstance::instantiate(&mut store, &module, Some(&imports))?;
+    let v128 = |lanes: [u32; 4]| {
+        let mut bytes = [0; 16];
+        for (chunk, lane) in bytes.chunks_exact_mut(4).zip(lanes) {
+            chunk.copy_from_slice(&lane.to_le_bytes());
+        }
+        WasmValue::V128(bytes)
+    };
+    let reply = [WasmValue::I64(11), WasmValue::I32(12), WasmValue::I64(13), WasmValue::I32(14), v128([0, 0, 0, 15])];
+    let expected_args =
+        [WasmValue::I32(1), WasmValue::I64(2), WasmValue::I32(3), WasmValue::I64(4), v128([5, 6, 7, 8])];
+    // The run result adds the untouched 7 and 9 below the call to the ordered sum.
+    let sum = 11 + 12 * 10 + 13 * 100 + 14 * 1000 + 15 * 10000;
+    for (suspend, fuel) in [(true, 1), (false, 1), (true, 100), (false, 100)] {
+        let function = instance.func_untyped(&store, "run")?;
+        let mut results = [WasmValue::I64(-1)];
+        let mut execution = function.call_resumable_with_host_calls(&mut store, &[], &mut results)?;
+        while execution.resume_with_fuel(100)? == HostExecProgress::Suspended {}
+        let call = execution.host_call().unwrap();
+        assert_eq!(call.params(), &expected_args);
+        call.complete(&reply)?;
+        if suspend {
+            // Suspending right after completion stores the result tops before they are used.
+            assert_eq!(execution.resume_with_fuel(0)?, HostExecProgress::Suspended);
+        }
+        while execution.resume_with_fuel(fuel)? == HostExecProgress::Suspended {}
+        drop(execution);
+        assert_eq!(results, [WasmValue::I64(sum + 7 + 9)]);
+
+        let function = instance.func_untyped(&store, "tail")?;
+        let mut results =
+            [WasmValue::I32(-1), WasmValue::I32(-1), WasmValue::I32(-1), WasmValue::I32(-1), WasmValue::I32(-1)];
+        let mut execution = function.call_resumable_with_host_calls(&mut store, &[], &mut results)?;
+        while execution.resume_with_fuel(100)? == HostExecProgress::Suspended {}
+        let call = execution.host_call().unwrap();
+        assert_eq!(call.params(), &expected_args);
+        call.complete(&reply)?;
+        // The tail call returns its results straight from the root frame.
+        assert_eq!(execution.resume_with_fuel(0)?, HostExecProgress::Completed);
+        drop(execution);
+        assert_eq!(results, reply);
+    }
+    Ok(())
+}
