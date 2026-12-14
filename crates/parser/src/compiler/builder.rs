@@ -224,6 +224,8 @@ impl FunctionBuilder<'_> {
     /// Lowers a function body without running the Wasm validator.
     pub(super) fn lower_operators(&mut self, reader: &mut OperatorsReader<'_>, options: &ParserOptions) -> Result<()> {
         while !reader.eof() {
+            #[cfg(feature = "diagnostics")]
+            self.emitter.set_source_offset(reader.original_position())?;
             let res = if options.limits.max_br_table_targets.is_some()
                 || options.limits.max_array_new_fixed_elements.is_some()
             {
@@ -260,6 +262,8 @@ impl FunctionBuilder<'_> {
     ) -> Result<()> {
         while !reader.eof() {
             let position = reader.original_position();
+            #[cfg(feature = "diagnostics")]
+            self.emitter.set_source_offset(position)?;
             let mut visitor = ValidatingVisitor { validator, builder: self, position };
             let res = if options.limits.max_br_table_targets.is_some()
                 || options.limits.max_array_new_fixed_elements.is_some()

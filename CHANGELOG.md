@@ -30,6 +30,12 @@ This release introduces accumulator registers and improves both instruction disp
 - Added `nightly` to enable all supported nightly optimizations, with automatic compiler capability detection.
 - Added nightly float intrinsics and portable Wasm math for `no_std`, removing the `libm` dependency.
 - Added automatic WASI Preview 1 support to the CLI, with `--dir` for directory access and `--env` for guest environment variables.
+- `Function::call_resumable_with_host_calls` and `HostExecution` for externally serviced host calls,
+  with checked results, rooted arguments, and access to the calling module's context, behind the
+  opt-in `external-host-calls` feature.
+- Experimental numeric C continuations in `wasm_ext.h`, with a shared WAMR fixture and
+  disabled-feature linked-artifact measurements. The shared fixtures also exercise guest GC
+  and SIMD across suspension, cancellation and indirect host calls.
 
 ### Fixed
 
