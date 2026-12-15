@@ -156,9 +156,19 @@ impl ValueStack {
         max_stack: &ValueCounts,
     ) -> Result<StackBase, Trap> {
         let s32 = self.stack_32.prepare_locals(base.s32 as usize, locals.c32 as usize, max_stack.c32 as usize)?;
-        let s64 = self.stack_64.prepare_locals(base.s64 as usize, locals.c64 as usize, max_stack.c64 as usize)?;
-        let s128 = self.stack_128.prepare_locals(base.s128 as usize, locals.c128 as usize, max_stack.c128 as usize)?;
-        // Each lane checked the reservation, including these frame-base conversions, before growth.
+        // An unused lane has no parameters or locals to reserve. Keep its frame base so a tail
+        // call still discards the caller's values when the prepared layout is initialized.
+        let s64 = if locals.c64 | max_stack.c64 == 0 {
+            base.s64 as usize
+        } else {
+            self.stack_64.prepare_locals(base.s64 as usize, locals.c64 as usize, max_stack.c64 as usize)?
+        };
+        let s128 = if locals.c128 | max_stack.c128 == 0 {
+            base.s128 as usize
+        } else {
+            self.stack_128.prepare_locals(base.s128 as usize, locals.c128 as usize, max_stack.c128 as usize)?
+        };
+        // Used lanes checked these conversions before growth; unused lanes reuse a live frame base.
         Ok(StackBase { s32: s32 as u32, s64: s64 as u32, s128: s128 as u32 })
     }
 
