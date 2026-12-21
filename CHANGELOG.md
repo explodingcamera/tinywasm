@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v0.12.0] - 2026-12-14
 
-This release introduces accumulator registers and improves both instruction dispatch and memory access. On an AMD Ryzen 7 5800X with Rust nightly, tail calls, and SIMD, CoreMark scored 68% higher and execution benchmarks took 42% less time on average compared with 0.11.0.
+This release brings some major performance improvements by using accumulator registers and optimizing instruction dispatch and memory access. On an AMD Ryzen 7 5800X with Rust nightly, CoreMark scored 68% higher and execution benchmarks took 42% less time on average compared with 0.11.0.
 
 ### Breaking Changes
 

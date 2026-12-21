@@ -2,7 +2,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-latest-blue?style=flat-square)](https://docs.rs/tinywasm/latest/tinywasm/) [![Build](https://img.shields.io/github/actions/workflow/status/explodingcamera/tinywasm/test.yaml?branch=next&style=flat-square&label=build)](https://github.com/explodingcamera/tinywasm/actions/workflows/test.yaml?query=branch%3Anext) [![Crates.io](https://img.shields.io/crates/v/tinywasm.svg?logo=rust&style=flat-square)](https://crates.io/crates/tinywasm) [![License](https://img.shields.io/crates/l/tinywasm.svg?style=flat-square)](./LICENSE-APACHE)
 
-TinyWasm is a small, `no_std` compatible WebAssembly interpreter fully written in safe Rust.[^simd] It fully supports WebAssembly 3.0, including [WasmGC](https://github.com/WebAssembly/gc) and [SIMD](https://github.com/WebAssembly/simd), as well as the [threads](https://github.com/WebAssembly/threads)[^threads], [custom page sizes](https://github.com/WebAssembly/custom-page-sizes), and [wide arithmetic](https://github.com/WebAssembly/wide-arithmetic) proposals.
+TinyWasm is a small, `no_std` compatible WebAssembly interpreter written in safe Rust.[^simd] It fully supports WebAssembly 3.0, including [WasmGC](https://github.com/WebAssembly/gc) and [SIMD](https://github.com/WebAssembly/simd), as well as the [threads](https://github.com/WebAssembly/threads)[^threads], [custom page sizes](https://github.com/WebAssembly/custom-page-sizes), and [wide arithmetic](https://github.com/WebAssembly/wide-arithmetic) proposals.
 
 [^simd]: The interpreter uses `unsafe` only for optional, platform-specific SIMD optimizations.
 
@@ -12,7 +12,7 @@ TinyWasm is a small, `no_std` compatible WebAssembly interpreter fully written i
 
 ```toml
 [dependencies]
-tinywasm = "0.12.0-beta.2"
+tinywasm = "0.12.0"
 ```
 
 For the best performance, use a nightly version of Rust so TinyWasm can dispatch instructions with explicit tail calls.
@@ -42,7 +42,7 @@ See the [API docs](https://docs.rs/tinywasm) and [Cargo features](https://docs.r
 You can call the same `add` function from the [CLI](./crates/cli/README.md):
 
 ```sh
-cargo +nightly install tinywasm-cli@0.12.0-beta.2
+cargo +nightly install tinywasm-cli@0.12.0
 tinywasm run --invoke add add.wasm 2 3
 ```
 

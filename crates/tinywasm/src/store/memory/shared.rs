@@ -22,9 +22,6 @@ use crate::{ResourceLimiter, Result, Trap};
 /// Wasm atomics use the same mutex. An atomic read-modify-write holds the lock for
 /// the whole operation, while separate loads and stores can interleave with other
 /// threads. Atomic wait releases the lock while sleeping.
-///
-/// A lock-free implementation would require a different storage and host-access design,
-/// with particular care for overlapping accesses and WebAssembly's memory model.
 #[derive(Clone)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub struct MemoryShared(Arc<MemorySharedInstance>);
@@ -49,9 +46,11 @@ impl core::fmt::Debug for MemorySharedInstance {
     }
 }
 
-/// Holds the memory lock while accessing its bytes.
+/// Exclusive access to the bytes of a [`MemoryShared`].
 ///
-/// Until this guard is dropped, other threads cannot access the memory's bytes or grow it.
+/// Obtain the guard with [`MemoryShared::lock`]. It holds the lock while you
+/// read or write memory, so other threads cannot access or grow that memory
+/// until you drop the guard.
 pub struct MemorySharedGuard<'a> {
     pub(crate) kind: MemoryType,
     pub(crate) inner: MutexGuard<'a, MemoryStorage>,

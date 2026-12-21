@@ -30,11 +30,13 @@ impl Display for ParseLimitKind {
     }
 }
 
-/// Optional limits for parsing modules from untrusted sources.
+/// Limits on WebAssembly input size and counts that can grow during parsing.
 ///
-/// These limit encoded input and specific forms of parse-time expansion. They do
-/// not constitute a hard bound on the parser's total memory use. Validation
-/// should remain enabled for untrusted modules.
+/// For example, [`Self::with_max_module_bytes`] bounds the encoded input, while
+/// [`Self::with_max_section_items`] bounds the number of entries after the
+/// parser expands compact encodings. Exceeding a configured bound returns
+/// [`ParseError::LimitExceeded`]. Keep validation enabled for untrusted modules,
+/// even if you set limits. These bounds do not cap total parser memory use.
 ///
 /// ```
 /// use tinywasm_parser::{ParseLimits, Parser, ParserOptions};

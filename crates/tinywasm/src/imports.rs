@@ -10,7 +10,7 @@ use tinywasm_types::*;
 #[derive(Clone)]
 #[cfg_attr(feature = "debug", derive(core::fmt::Debug))]
 #[non_exhaustive]
-/// An external import value.
+/// A value that can satisfy a WebAssembly import.
 pub enum Extern {
     /// A global instance.
     Global(Global),
@@ -57,9 +57,17 @@ impl From<MemoryShared> for Extern {
     }
 }
 
-/// Imports for a module instance
+/// The values to supply when a WebAssembly module is instantiated.
 ///
-/// This is used to link a module instance to its imports
+/// Each Wasm import names a module and an item, such as `"host"` and `"log"`.
+/// Use [`Self::define`] to supply an item by those names, or [`Self::link_module`]
+/// to supply all the exports of another instance under one module name. Pass
+/// the resulting set to [`crate::ModuleInstance::instantiate`] to resolve the
+/// module's imports.
+///
+/// You can reuse host function definitions across stores, but linked instances
+/// and store-owned values must come from the store in which you instantiate
+/// the module.
 ///
 /// ## Example
 /// ```rust
@@ -102,9 +110,6 @@ impl From<MemoryShared> for Extern {
 /// # Ok(())
 /// # }
 /// ```
-/// Host function definitions are store-independent, so the imports object can be borrowed by
-/// [`crate::ModuleInstance::instantiate`] for multiple stores.
-/// TinyWasm also matches GC reference types to each module when it links an imported host function.
 #[derive(Default, Clone)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub struct Imports {
@@ -135,9 +140,11 @@ impl Imports {
         self
     }
 
-    /// Link a module
+    /// Make an instance's exports available under a module name.
     ///
-    /// This will automatically link all imported values on instantiation
+    /// When you instantiate the importing module, TinyWasm looks for matching
+    /// exports in `instance`. An item registered with [`Self::define`] takes
+    /// precedence over an export with the same module and item names.
     pub fn link_module(&mut self, name: &str, instance: crate::ModuleInstance) -> Result<&mut Self> {
         self.modules.insert(name.to_string(), instance);
         Ok(self)

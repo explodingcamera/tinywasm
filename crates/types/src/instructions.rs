@@ -2,6 +2,8 @@ use crate::{operands::*, operations::*, *};
 use alloc::boxed::Box;
 
 /// A catch clause attached to a lowered `try_table` instruction.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/instructions.html#syntax-catch>.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -25,6 +27,9 @@ pub struct ExceptionHandler {
     pub catches: Box<[ExceptionCatch]>,
 }
 
+/// An instruction in a constant expression, such as a global initializer.
+///
+/// See <https://webassembly.github.io/spec/core/valid/instructions.html#constant-expressions>.
 #[derive(Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]

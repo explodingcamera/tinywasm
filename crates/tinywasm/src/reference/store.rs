@@ -36,7 +36,7 @@ impl StoreItem {
     }
 }
 
-/// A memory instance in a store.
+/// A handle to linear memory in a [`Store`].
 ///
 /// See <https://webassembly.github.io/spec/core/exec/runtime.html#memory-instances>
 ///
@@ -61,21 +61,21 @@ impl StoreItem {
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub struct Memory(pub(crate) StoreItem);
 
-/// A table instance in a store.
+/// A handle to a WebAssembly table in a [`Store`].
 ///
 /// See <https://webassembly.github.io/spec/core/exec/runtime.html#table-instances>
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub struct Table(pub(crate) StoreItem);
 
-/// A global instance in a store.
+/// A handle to a WebAssembly global in a [`Store`].
 ///
 /// See <https://webassembly.github.io/spec/core/exec/runtime.html#global-instances>
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub struct Global(pub(crate) StoreItem);
 
-/// A tag instance in a store.
+/// A handle to a WebAssembly exception tag in a [`Store`].
 ///
 /// See <https://webassembly.github.io/spec/core/exec/runtime.html#tag-instances>
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -259,9 +259,12 @@ fn rooted_object<'a>(store: &'a Store, root: &impl StoredRef, kind: ReferentKind
     Ok(store.state.gc.resolve(value).ok_or(Trap::InvalidReference)?)
 }
 
-/// A cursor over a [`Memory`] instance.
+/// An I/O cursor over a [`Memory`] instance.
 ///
-/// Available with the `std` feature enabled.
+/// With the `std` feature, use [`Memory::cursor`] to access WebAssembly memory
+/// through [`Read`](crate::std::io::Read), [`Write`](crate::std::io::Write), and
+/// [`Seek`](crate::std::io::Seek). Writes stop at the current end of memory.
+/// To grow the memory, you need drop the cursor again and call [`Memory::grow`].
 #[cfg(feature = "std")]
 pub struct MemoryCursor<'a> {
     memory: &'a mut MemoryInstance,

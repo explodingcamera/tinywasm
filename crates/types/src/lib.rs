@@ -68,10 +68,13 @@ pub mod archive {
     impl core::error::Error for TwasmError {}
 }
 
-/// TinyWasm's parsed and lowered representation of a WebAssembly module.
+/// A WebAssembly module translated to TinyWasm bytecode.
 ///
-/// Modules produced by the parser are validated by default, but validation can be
-/// disabled for trusted input. Do not trust modules or archives from third parties.
+/// Because a store holds the runtime state of its instances, you can reuse a
+/// `Module` across stores without having to parse the Wasm again.
+///
+/// The parser validates Wasm by default. Loading a `.twasm` archive skips
+/// validation, so load archives only from sources you trust.
 ///
 /// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-module>
 #[derive(Clone, Default, PartialEq)]
@@ -273,7 +276,9 @@ impl Module {
     }
 }
 
-/// A module export descriptor.
+/// The name and declared type of an export
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-export>.
 pub struct ModuleExport<'a> {
     /// Export name.
     pub name: &'a str,
@@ -281,9 +286,11 @@ pub struct ModuleExport<'a> {
     pub ty: ExportType<'a>,
 }
 
-/// A module import descriptor.
+/// The module name, item name, and required type of a WebAssembly import.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-import>.
 pub struct ModuleImport<'a> {
-    /// Importing module name.
+    /// The module name requested by the import, such as `"host"`.
     pub module: &'a str,
     /// Import name.
     pub name: &'a str,
@@ -291,7 +298,9 @@ pub struct ModuleImport<'a> {
     pub ty: ImportType<'a>,
 }
 
-/// Imported entity type.
+/// The type a WebAssembly import requires.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-importdesc>.
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub enum ImportType<'a> {
     /// Imported function type.
@@ -306,7 +315,9 @@ pub enum ImportType<'a> {
     Tag(&'a FuncType),
 }
 
-/// Exported entity type.
+/// The declared type of a WebAssembly export.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-externtype>.
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub enum ExportType<'a> {
     /// Exported function type.
@@ -321,7 +332,7 @@ pub enum ExportType<'a> {
     Tag(&'a FuncType),
 }
 
-/// A WebAssembly External Kind.
+/// The kind of WebAssembly item named by an import or export.
 ///
 /// See <https://webassembly.github.io/spec/core/syntax/types.html#external-types>
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,6 +371,8 @@ pub type DataAddr = Addr;
 /// A function index in a WebAssembly module's function index space.
 ///
 /// This remains module-local until instantiation resolves it to a [`FuncAddr`].
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-funcidx>.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -380,16 +393,17 @@ impl ModuleFuncIdx {
     }
 }
 
-/// An address in the current type space.
+/// A type index, relative to a module before instantiation and to a store afterward.
 ///
-/// Parsed modules use module-local addresses; instantiated types use their store's canonical addresses.
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-typeidx>
+/// for module-local indices.
 pub type TypeAddr = Addr;
 pub type LocalAddr = u16; // there can't be more than 50.000 locals in a function
 pub type ModuleInstanceId = Addr;
 
-/// A WebAssembly External Value.
+/// The store address of a WebAssembly external value, with its kind.
 ///
-/// See <https://webassembly.github.io/spec/core/exec/runtime.html#external-values>
+/// See <https://webassembly.github.io/spec/core/exec/runtime.html#external-addresses>.
 #[derive(Clone)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub enum ExternVal {
@@ -509,6 +523,9 @@ impl<'a> FromIterator<&'a WasmType> for ValueCounts {
     }
 }
 
+/// A lowered WebAssembly function body
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-func>.
 #[derive(Clone, PartialEq, Default)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -533,6 +550,8 @@ pub struct WasmFunctionData {
 }
 
 /// A WebAssembly Module Export
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-export>.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -545,6 +564,9 @@ pub struct Export {
     pub index: u32,
 }
 
+/// A global definition
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-global>.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -591,17 +613,26 @@ impl Default for GlobalType {
 
 /// A WebAssembly table type.
 ///
-/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-tabletype>
+/// Table sizes count elements. Use [`Self::new`] for a table with 32-bit
+/// indices or [`Self::new64`] for one with 64-bit indices.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-tabletype>.
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
 pub struct TableType {
     arch: MemoryArch,
+    /// The kind of reference the table holds.
     pub element_type: RefType,
+    /// The number of elements the table starts with.
     pub size_initial: u64,
+    /// The declared maximum number of elements, or `None` if omitted.
     pub size_max: Option<u64>,
 }
 
+/// A table definition with an optional initializer for its entries.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-table>.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -631,9 +662,23 @@ impl TableType {
     }
 }
 
-/// A WebAssembly memory type.
+/// The address width, page size, and page limits of a WebAssembly linear memory.
 ///
-/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-memtype>
+/// Memory limits count pages, which are 64 KiB by default. If a memory has no
+/// declared maximum, [`Self::page_count_max`] uses the limit for its address
+/// width and page size. Use [`Self::page_count_max_declared`] when you need to
+/// tell whether the module declared a maximum.
+///
+/// ```
+/// use tinywasm_types::MemoryType;
+///
+/// let memory = MemoryType::default().with_page_count_initial(2);
+/// assert_eq!(memory.page_count_initial() * memory.page_size(), 128 * 1024);
+/// assert_eq!(memory.page_count_max_declared(), None);
+/// assert_eq!(memory.page_count_max(), 65_536);
+/// ```
+///
+/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-memtype>.
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -677,6 +722,8 @@ impl MemoryType {
         self.page_count_initial
     }
 
+    /// The declared maximum page count, or the limit for this address width
+    /// and page size if no maximum was declared.
     #[inline]
     pub const fn page_count_max(&self) -> u64 {
         if let Some(page_count_max) = self.page_count_max {
@@ -692,6 +739,7 @@ impl MemoryType {
         self.page_count_max
     }
 
+    /// The size of one memory page in bytes.
     #[inline]
     pub const fn page_size(&self) -> u64 {
         if let Some(page_size) = self.page_size { page_size } else { MEM_PAGE_SIZE }
@@ -728,11 +776,16 @@ impl Default for MemoryType {
     }
 }
 
+/// The width of a WebAssembly memory address or table index.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-addrtype>.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
 pub enum MemoryArch {
+    /// Uses `i32` operands for addresses or indices.
     I32,
+    /// Uses `i64` operands for addresses or indices.
     I64,
 }
 
@@ -754,6 +807,9 @@ impl TagType {
     }
 }
 
+/// An import declaration as stored in a parsed module.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-import>.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -763,6 +819,9 @@ pub struct Import {
     pub kind: ImportKind,
 }
 
+/// The kind and type expected by an import declaration.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-importdesc>.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -786,6 +845,9 @@ impl From<&ImportKind> for ExternalKind {
     }
 }
 
+/// A data segment containing bytes for linear memory.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-data>.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -795,6 +857,10 @@ pub struct Data {
     pub kind: DataKind,
 }
 
+/// Whether a data segment initializes memory during instantiation or is
+/// available to copy later.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-datamode>.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -803,6 +869,9 @@ pub enum DataKind {
     Passive,
 }
 
+/// An element segment containing reference initializers.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-elem>.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
@@ -813,6 +882,9 @@ pub struct Element {
     pub ty: RefType,
 }
 
+/// How a module uses an element segment.
+///
+/// See <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-elemmode>.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]

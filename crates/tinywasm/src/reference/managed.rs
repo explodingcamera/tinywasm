@@ -79,19 +79,19 @@ macro_rules! reference_types {
 }
 
 reference_types! {
-    /// An owned WebAssembly `anyref`.
+    /// A reference to a value in the WebAssembly `anyref` hierarchy.
     AnyRef,
-    /// An owned WebAssembly `eqref`.
+    /// A WebAssembly reference that can be compared with `ref.eq`.
     EqRef,
-    /// An owned WebAssembly `i31ref`.
+    /// A WebAssembly `i31ref` containing a 31-bit integer.
     I31Ref,
-    /// An owned WebAssembly `structref`.
+    /// A reference to a WebAssembly GC struct.
     StructRef,
-    /// An owned WebAssembly `arrayref`.
+    /// A reference to a WebAssembly GC array.
     ArrayRef,
-    /// An owned WebAssembly `externref`.
+    /// A WebAssembly `externref`.
     ExternRef,
-    /// An owned WebAssembly `exnref`.
+    /// A reference to a WebAssembly exception.
     ExnRef,
 }
 
@@ -134,7 +134,11 @@ macro_rules! impl_to_any {
 
 impl_to_any!(EqRef, I31Ref, StructRef, ArrayRef, ExternRef);
 
-/// A Store-aware WebAssembly function reference.
+/// A WebAssembly function reference tied to a specific store.
+///
+/// Use [`crate::Function::from_func_ref`] to turn the reference into a callable
+/// handle in that store. When you need to pass a callable handle back to Wasm,
+/// you can convert it with [`crate::Function::as_func_ref`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FuncRef {
     store: StoreId,

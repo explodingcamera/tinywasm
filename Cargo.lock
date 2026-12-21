@@ -46,9 +46,9 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bench"
@@ -130,9 +130,9 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -461,9 +461,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-raw-sys"
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "autocfg",
  "log",
@@ -804,14 +804,14 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-c-api"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "tinywasm",
 ]
 
 [[package]]
 name = "tinywasm-cli"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "bpaf",
  "env_logger",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-parser"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "log",
  "tinywasm-types",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-root"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "tinywasm",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-types"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "portable-atomic-util",
  "postcard",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "tinywasm-wasi"
-version = "0.12.0-beta.2"
+version = "0.12.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",

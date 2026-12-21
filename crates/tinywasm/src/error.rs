@@ -10,7 +10,7 @@ use crate::{ExnRef, WasmValue};
 #[cfg(feature = "parser")]
 pub use tinywasm_parser::ParseError;
 
-/// Errors that can occur for `TinyWasm` operations
+/// An error returned by a TinyWasm operation.
 #[non_exhaustive]
 pub enum Error {
     /// A WebAssembly trap occurred
@@ -149,11 +149,10 @@ impl Error {
     }
 }
 
-/// An execution or runtime trap.
+/// A WebAssembly trap or a TinyWasm runtime failure.
 ///
-/// Variant names follow WebAssembly testsuite trap messages where possible. This also includes
-/// TinyWasm runtime failures, such as stack exhaustion, allocation failure, and invalid host handles.
-/// Host callback errors are reported separately as [`Error::HostFunction`].
+/// Runtime failures include stack exhaustion and invalid handles. See
+/// [`Error::HostFunction`] for errors from host callbacks during Wasm execution.
 ///
 /// See <https://webassembly.github.io/spec/core/exec/runtime.html#syntax-trap>
 #[non_exhaustive]

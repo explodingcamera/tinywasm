@@ -18,22 +18,26 @@
     forbid(unsafe_code)
 )]
 #![deny(unsafe_code)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! TinyWasm is a small, fast WebAssembly interpreter written in safe Rust.[^simd]
-//! It fully supports WebAssembly 3.0, including WasmGC and SIMD, as well as the
-//! threads, custom page sizes, and wide arithmetic proposals.
+//! TinyWasm is a small, `no_std` compatible WebAssembly interpreter written in safe Rust.[^simd]
+//! It fully supports WebAssembly 3.0, including [WasmGC] and [SIMD], as well as the
+//! [threads][threads-proposal][^threads], [custom page sizes], and [wide arithmetic] proposals.
 //!
-//! You can embed TinyWasm in applications that use `std` or `no_std` with `alloc`.
+//! [WasmGC]: https://github.com/WebAssembly/gc
+//! [SIMD]: https://github.com/WebAssembly/simd
+//! [threads-proposal]: https://github.com/WebAssembly/threads
+//! [custom page sizes]: https://github.com/WebAssembly/custom-page-sizes
+//! [wide arithmetic]: https://github.com/WebAssembly/wide-arithmetic
 //!
 //! [^simd]: The interpreter uses `unsafe` only for optional, platform-specific SIMD optimizations.
-
-#![cfg_attr(docsrs, feature(doc_cfg))]
+//! [^threads]: Shared memory handles and blocking atomic wait/notify require `std`.
 //!
 //! ## Getting started
 //!
-//! To call a WebAssembly function from Rust, parse the module, instantiate it in
-//! a [`Store`], and look up the export by name. Here, `add` takes two `i32`
-//! arguments and returns an `i32`.
+//! This example uses [`add.wasm`] to add two `i32` values from Rust.
+//!
+//! [`add.wasm`]: https://github.com/explodingcamera/tinywasm/blob/next/examples/wasm/add.wasm
 //!
 //! ```rust
 //! # #[cfg(feature = "parser")]
@@ -52,65 +56,61 @@
 //! # fn main() {}
 //! ```
 //!
-//! The example passes `None` to [`ModuleInstance::instantiate`] because `add.wasm`
-//! has no imports. To supply host functions, memories, tables, globals, tags, or
-//! exports from other modules, register them in [`Imports`] and pass `Some(&imports)`.
+//! The [examples directory] also shows how to [link two modules] and
+//! [run a function with a fuel budget].
 //!
-//! [`ModuleInstance::func`] checks the signature when you look up the export.
-//! If you only know the signature at runtime, use [`ModuleInstance::func_untyped`]
-//! and pass arguments as [`WasmValue`]s.
-//!
-//! See the [examples](https://github.com/explodingcamera/tinywasm/tree/next/examples)
-//! for more ways to connect a module to its host.
-//!
-//! ## Stores and references
-//!
-//! You can instantiate the same [`Module`] in multiple stores. Each store owns
-//! its runtime state. Passing a reference from one store to another returns
-//! [`Trap::InvalidStore`]. In typed calls, `Option<T>` represents a nullable
-//! reference. For untyped calls, use [`RefValue`].
-//!
-//! Handles such as [`StructRef`] and [`ExternRef`] keep the referenced object
-//! alive. Once the last handle is dropped and the guest can no longer reach
-//! the object, the garbage collector can reclaim it. Use [`Store::gc`] to
-//! request a collection.
+//! [link two modules]: https://github.com/explodingcamera/tinywasm/blob/next/examples/linking.rs
+//! [run a function with a fuel budget]: https://github.com/explodingcamera/tinywasm/blob/next/examples/resumable.rs
+//! [examples directory]: https://github.com/explodingcamera/tinywasm/tree/next/examples
 //!
 //! ## Validation and resource limits
 //!
-//! When loading Wasm from an untrusted source, keep the `validate` feature and
-//! `ParserOptions::validation` enabled. Both are on by default. Without validation,
-//! malformed modules can cause a panic during instantiation or execution.
-//!
-//! Validation doesn't limit resource use. Set `parser::ParseLimits` to bound
-//! input size and expansion during parsing. When creating an [`Engine`], use
-//! [`engine::Config`] to set stack limits and attach a [`ResourceLimiter`]
-//! to control memory growth, table growth, and GC allocations.
-//!
-//! To give control back to the host periodically, use [`Function::call_resumable`]
-//! and [`FuncExecution::resume_with_fuel`]. By default, fuel counts interpreter
-//! steps. If you have a deadline, check it between calls to `resume_with_fuel`.
+//! When parsing Wasm from an untrusted source, keep the default validation
+//! settings: leave the `validate` feature and
+#![cfg_attr(
+    feature = "parser",
+    doc = "[`ParserOptions::validation`](parser::ParserOptions#structfield.validation) enabled."
+)]
+#![cfg_attr(not(feature = "parser"), doc = "`ParserOptions::validation` enabled.")]
+//! This lets the parser reject invalid modules before you instantiate them.
+#![cfg_attr(feature = "parser", doc = "\nTo bound the input the parser accepts, set [`parser::ParseLimits`].")]
+#![cfg_attr(not(feature = "parser"), doc = "\nTo bound the input the parser accepts, set `parser::ParseLimits`.")]
+//! You can set separate limits for execution through [`engine::Config`].
 //!
 //! ## Precompiled modules
+#![cfg_attr(
+    feature = "archive",
+    doc = "To reuse a parsed [`Module`] across runs, save it as a `.twasm` archive\n\
+           with [`Module::serialize_twasm`] and load it with [`Module::try_from_twasm`].[^archive]\n\
+           Both methods require the `archive` feature."
+)]
+#![cfg_attr(
+    not(feature = "archive"),
+    doc = "Enable the `archive` feature to save a parsed [`Module`] as a `.twasm`\n\
+           archive for later runs.[^archive]"
+)]
 //!
-//! TinyWasm translates Wasm into interpreter bytecode during parsing. With the
-//! `archive` feature, you can save that bytecode with `Module::serialize_twasm`
-//! and load it with `Module::try_from_twasm` on subsequent runs.
-//!
-//! Only load `.twasm` archives from trusted sources. The loader checks the header
-//! and encoding but skips WebAssembly validation. Regenerate archives when you
-//! upgrade to an incompatible bytecode version.
+//! [^archive]: Load `.twasm` archives only from trusted sources. The loader checks
+//!     the header and encoding but skips WebAssembly validation. Regenerate
+//!     archives when you upgrade to an incompatible bytecode version.
 //!
 //! ## Cargo features
 //!
-//! The default features are `full`, `std`, `nightly`, and `simd-intrinsics`.
-//! For a `no_std` build, disable default features and enable the ones you need.
-//! For example, an application that only loads `.twasm` archives can enable
-//! `archive` alone to omit the parser and validator.
+//! TinyWasm enables `full`, `std`, `nightly`, and `simd-intrinsics` by default.
+//! For a `no_std` build, set `default-features = false` and enable the features
+//! you need.
 //!
 //! ### Features included in `full`
 //!
 //! - **`parser`:** Parses WebAssembly binaries with `tinywasm-parser`.
-//! - **`validate`:** Validates modules during parsing. Configure it with `parser::ParserOptions`.
+#![cfg_attr(
+    feature = "parser",
+    doc = "- **`validate`:** Validates modules during parsing. Configure it with [`parser::ParserOptions`]."
+)]
+#![cfg_attr(
+    not(feature = "parser"),
+    doc = "- **`validate`:** Validates modules during parsing. Configure it with `parser::ParserOptions`."
+)]
 //! - **`parallel-parser`:** Parses function bodies in parallel when `std` is enabled.
 //! - **`archive`:** Reads and writes `.twasm` archives.
 //! - **`state`:** Lets host callbacks access application state stored in a [`Store`].
@@ -118,10 +118,13 @@
 //!
 //! ### Other features
 //!
-//! - **`std`:** Enables parsing from files and streams, shared memory handles, and blocking atomic wait/notify across stores.
+//! - **`std`:** Adds shared memory handles and blocking atomic wait/notify across stores.
+//!   With `parser`, it also lets you parse Wasm from files and streams.
 //! - **`nightly`:** Enables the nightly optimizations supported by your compiler.
+//!   For the best performance, use a nightly version of Rust so TinyWasm can
+//!   dispatch instructions with explicit tail calls.
 //! - **`simd-intrinsics`:** Uses platform-specific SIMD instructions where available.
-//! - **`send`:** Makes stores and store-local handles movable across threads.
+//! - **`send`:** Lets you move stores and their handles between threads.
 //! - **`portable-atomic`:** Supports targets without native atomic compare-and-swap.
 //! - **`canonicalize-nans`:** Normalizes NaN results to a canonical NaN.
 //! - **`guest-debug`:** Lets you inspect non-exported items by index with `*_by_index` methods.
@@ -170,12 +173,12 @@ mod store;
 mod interpreter;
 use interpreter::InterpreterRuntime;
 
-/// Global configuration for the WebAssembly interpreter
+/// Configuration shared by WebAssembly stores.
 pub mod engine;
 pub use engine::{Engine, StackConfig};
 
 #[cfg(feature = "parser")]
-/// Re-export of [`tinywasm_parser`]. Requires `parser` feature.
+/// Parse WebAssembly into TinyWasm modules. Requires the `parser` feature.
 pub mod parser {
     pub use tinywasm_parser::*;
 }

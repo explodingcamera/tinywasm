@@ -24,8 +24,7 @@ impl<T: Send + Sync + ?Sized> HostFunctionCallback for T {}
 /// A reusable host function definition.
 ///
 /// Host functions accept thread-local callback state by default. With the
-/// `send` feature, callbacks must implement `Send + Sync` and host function
-/// definitions can be moved and shared across threads.
+/// `send` feature enabled, callbacks must implement `Send + Sync`.
 #[derive(Clone)]
 pub struct HostFunction(StoreShared<HostFunctionInner>);
 

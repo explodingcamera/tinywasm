@@ -45,17 +45,17 @@ use wasmparser::WasmFeatures;
 
 pub use tinywasm_types::Module;
 
-/// Parser optimization and lowering options.
+/// Settings for validation, input limits, and bytecode generation.
+///
+/// To add a size limit while keeping the default validation behavior, set
+/// [`Self::with_limits`] on the options you pass to [`Parser::new`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ParserOptions {
-    /// Whether to validate modules while parsing. Enabled by default when the
-    /// `validate` feature is enabled.
+    /// Validate modules while parsing. Defaults to `true` with the `validate` feature.
     ///
-    /// Requires the `validate` feature to have any effect.
-    ///
-    /// Disable this only for trusted input. Parsing without validation may produce
-    /// a module that violates runtime assumptions.
+    /// Disable validation only for trusted input. An invalid module can cause
+    /// a panic during instantiation or execution.
     pub validation: bool,
 
     /// Whether to apply optional bytecode optimizations.
@@ -106,12 +106,11 @@ impl ParserOptions {
         Self::default()
     }
 
-    /// Enable or disable WebAssembly validation.
+    /// Enable or disable WebAssembly validation during parsing.
     ///
-    /// Requires the `validate` feature to have any effect.
-    ///
-    /// Disable this only for trusted input. Parsing without validation may produce
-    /// a module that violates runtime assumptions.
+    /// Disable validation only for trusted Wasm, since malformed modules can
+    /// cause a panic during instantiation or execution. Enabling validation
+    /// in a build without the `validate` feature panics.
     pub const fn with_validation(mut self, enabled: bool) -> Self {
         assert!(!enabled || cfg!(feature = "validate"), "validation requires the `validate` feature");
         self.validation = enabled;
@@ -150,8 +149,7 @@ impl ParserOptions {
     /// This also applies when optimizations are disabled. Synthetic checkpoints consume no guest
     /// fuel. This bounds interpreter work, not time spent in bulk operations or host callbacks.
     ///
-    /// # Panics
-    /// Panics if `interval` is zero.
+    /// `interval` must be greater than zero.
     pub const fn with_checkpoint_interval(mut self, interval: usize) -> Self {
         self.checkpoint_interval = core::num::NonZeroUsize::new(interval).expect("checkpoint interval must be nonzero");
         self
@@ -189,7 +187,10 @@ impl ParserOptions {
     }
 }
 
-/// A WebAssembly parser
+/// A parser for WebAssembly binaries.
+///
+/// To customize validation or input limits, pass [`ParserOptions`] to
+/// [`Self::new`] before you parse a binary with [`Self::parse_module_bytes`].
 #[derive(Debug, Default)]
 pub struct Parser {
     options: ParserOptions,
@@ -385,7 +386,10 @@ impl Parser {
     }
 }
 
-/// Parse a module from bytes
+/// Parse a Wasm binary with default [`ParserOptions`].
+///
+/// To set input limits or change how the parser produces bytecode, create a
+/// [`Parser`] and call [`Parser::parse_module_bytes`].
 pub fn parse_bytes(wasm: &[u8]) -> Result<Module> {
     Parser::default().parse_module_bytes(wasm)
 }

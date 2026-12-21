@@ -3,10 +3,11 @@ use alloc::boxed::Box;
 use crate::ResourceLimiter;
 use crate::shared::StoreShared;
 
-/// Global configuration for the WebAssembly interpreter
+/// An interpreter engine with execution settings for WebAssembly stores.
 ///
-/// Can be cheaply cloned across stores. With the `send` feature, it can also be
-/// moved and shared across threads.
+/// To use the same custom settings in several stores, create an engine from a
+/// [`Config`] and pass a clone to [`crate::Store::new`] for each store.
+/// With `send` enabled, you can also share the engine across threads.
 ///
 /// ## Example
 /// ```rust
@@ -38,7 +39,7 @@ impl Engine {
     }
 }
 
-/// Fuel accounting policy for budgeted execution.
+/// How TinyWasm charges fuel when a call runs with a budget.
 #[non_exhaustive]
 #[derive(Default, Clone, Copy)]
 #[cfg_attr(feature = "debug", derive(Debug))]
@@ -62,7 +63,11 @@ const DEFAULT_VALUE_STACK_128_SIZE: usize = 4 * 1024; // 4k slots
 /// Default maximum size for the call stack (function frames).
 const DEFAULT_MAX_CALL_STACK_SIZE: usize = 1024; // 1024 frames
 
-/// Stack allocation policy.
+/// The initial capacity and maximum size of a value stack or call stack.
+///
+/// Sizes count values for a value stack and frames for the call stack.
+/// Use [`Self::fixed`] to reserve the full capacity when the store is created,
+/// or [`Self::dynamic`] to let the stack grow as needed up to the limit.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "debug", derive(Debug))]
 pub struct StackConfig {
@@ -82,13 +87,19 @@ impl StackConfig {
     }
 
     /// Creates a dynamically growing stack with the given initial size and element limit.
+    ///
+    /// `initial_size` must be no greater than `max_size`.
     pub const fn dynamic(initial_size: usize, max_size: usize) -> Self {
         assert!(initial_size <= max_size, "initial_size must be less than or equal to max_size");
         Self { initial_size, max_size, dynamic: true }
     }
 }
 
-/// Configuration for the WebAssembly interpreter
+/// Settings to use when creating an [`Engine`].
+///
+/// Stack settings limit the interpreter's value stacks and call stack. To
+/// control requests for linear memory, tables, and GC allocations, set a
+/// [`ResourceLimiter`] with [`Self::with_resource_limiter`].
 ///
 /// ## Example
 /// ```rust

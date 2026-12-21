@@ -108,9 +108,9 @@ impl CompositeType {
     }
 }
 
-/// The type of a WebAssembly function.
+/// A WebAssembly function signature.
 ///
-/// See <https://webassembly.github.io/spec/core/syntax/types.html#function-types>
+/// See <https://webassembly.github.io/spec/core/syntax/types.html#syntax-functype>.
 #[derive(Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "archive", derive(serde::Serialize, serde::Deserialize))]
 pub struct FuncType {

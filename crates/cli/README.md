@@ -5,7 +5,7 @@
 Use nightly Rust for best performance:
 
 ```sh
-cargo +nightly install tinywasm-cli@0.12.0-beta.2
+cargo +nightly install tinywasm-cli@0.12.0
 ```
 
 ## Usage

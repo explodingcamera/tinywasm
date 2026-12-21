@@ -142,7 +142,10 @@ type StoredState = dyn Any;
 #[cfg(all(feature = "state", feature = "send"))]
 type StoredState = dyn Any + Send;
 
-/// Runtime state used by WebAssembly instances and host functions.
+/// The runtime state for a group of WebAssembly instances.
+///
+/// Functions and other store-owned handles refers to a objects in a particular
+/// store. Using these with other stores returns [`Trap::InvalidStore`].
 ///
 /// ## Example
 /// ```rust

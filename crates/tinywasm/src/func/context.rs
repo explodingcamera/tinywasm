@@ -3,7 +3,10 @@ use tinywasm_types::ModuleInstanceId;
 use crate::interpreter::stack::StackBase;
 use crate::{Error, FromWasmValues, FuncRef, Function, FunctionTyped, IntoWasmValues, Result, Store, WasmValue};
 
-/// The context of a host-function call
+/// The store and module context available to a host callback.
+///
+/// Use [`Self::store_mut`] to access state in the store and [`Self::call`] or
+/// [`Self::call_untyped`] to make a nested Wasm call.
 #[cfg_attr(feature = "debug", derive(core::fmt::Debug))]
 pub struct FuncContext<'a> {
     pub(crate) store: &'a mut crate::Store,
@@ -77,16 +80,10 @@ impl FuncContext<'_> {
         self.store.execution_fuel
     }
 
-    /// Call a function from within the current host-function invocation.
+    /// Call a Wasm function from a host callback and write its results to `results`.
     ///
-    /// This is the safe way for host functions to perform blocking reentrant
-    /// calls into Wasm. Unlike [`Function::call`], it preserves the active
-    /// invocation's stacks and resumes the host caller after the nested call
-    /// completes.
-    ///
-    /// Nested calls are currently blocking only. If the surrounding invocation
-    /// is resumed with fuel, this method does not suspend and
-    /// later continue the host function in the middle of the nested call.
+    /// The nested call runs to completion or returns an error before the
+    /// callback continues, even if the outer call runs with a fuel budget.
     pub fn call_untyped(&mut self, func: &Function, args: &[WasmValue], results: &mut [WasmValue]) -> Result<()> {
         if !self.store.execution_active {
             return Err(Error::other("FuncContext::call requires an active host-function invocation"));

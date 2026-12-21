@@ -68,16 +68,19 @@ impl core::fmt::Debug for TwasmError {
 }
 
 impl Module {
-    /// Creates a [`Module`] from internal `twasm` archive bytes.
+    /// Loads a [`Module`] from a `.twasm` archive.
     ///
-    /// Archives are version-specific and are not validated as untrusted input.
-    /// Only load archives from a trusted source.
+    /// The loader checks the archive header and encoding but does not validate
+    /// WebAssembly. Load archives only from trusted sources.
     pub fn try_from_twasm(wasm: &[u8]) -> Result<Self, TwasmError> {
         let len = validate_magic(wasm)?;
         postcard::from_bytes(&wasm[len..]).map_err(TwasmError::Codec)
     }
 
-    /// Serializes the [`Module`] into a vector of bytes.
+    /// Saves the module as a `.twasm` archive.
+    ///
+    /// Load the resulting bytes with [`Module::try_from_twasm`] to reuse the
+    /// parsed module without reading the original Wasm again.
     pub fn serialize_twasm(&self) -> Result<Vec<u8>, TwasmError> {
         postcard::to_extend(self, Vec::from(TWASM_MAGIC)).map_err(TwasmError::Codec)
     }

@@ -16,7 +16,10 @@ use crate::{
 #[cfg(feature = "std")]
 use crate::{MemoryShared, store::SHARED_MEM_BIT};
 
-/// A typed view over an exported extern value.
+/// A WebAssembly external value exported by a [`ModuleInstance`].
+///
+/// Use [`ModuleInstance::extern_item`] to look up an export by name without
+/// specifying its kind.
 pub enum ExternItem {
     /// Exported function handle.
     Func(Function),
@@ -33,20 +36,30 @@ pub enum ExternItem {
     Tag(Tag),
 }
 
-/// An instantiated WebAssembly module
+/// An instance of a WebAssembly module in a [`Store`].
 ///
-/// Create a `ModuleInstance` by parsing a module, creating a [`Store`], and then calling
-/// [`ModuleInstance::instantiate`].
+/// Look up an exported function with [`Self::func`] and pass the same store
+/// when you call it. Use [`Self::exports`] to inspect the available exports
+/// if you don't know their names in advance.
 ///
 /// ## Example
+///
+/// Two instances of the same module have separate copies of a global defined
+/// by the module.
+///
 /// ```rust
 /// # fn main() -> tinywasm::Result<()> {
-/// # use tinywasm::{ModuleInstance, Store};
-/// # let wasm = wat::parse_str("(module)").expect("valid wat");
+/// use tinywasm::{ModuleInstance, Store, WasmValue};
+///
+/// let source = r#"(module (global (export "counter") (mut i32) (i32.const 0)))"#;
+/// let wasm = wat::parse_str(source).expect("valid wat");
 /// let module = tinywasm::parse_bytes(&wasm)?;
 /// let mut store = Store::default();
-/// let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
-/// # let _ = instance;
+/// let first = ModuleInstance::instantiate(&mut store, &module, None)?;
+/// let second = ModuleInstance::instantiate(&mut store, &module, None)?;
+///
+/// first.global("counter")?.set(&mut store, WasmValue::I32(1))?;
+/// assert_eq!(second.global("counter")?.get(&mut store)?, WasmValue::I32(0));
 /// # Ok(())
 /// # }
 /// ```
@@ -179,7 +192,11 @@ impl ModuleInstance {
         self.0.id
     }
 
-    /// Instantiate the module in the given store
+    /// Create an instance in the given store and run the module's start function, if any.
+    ///
+    /// Use [`Imports`] to supply items from the host or exports from other
+    /// instances. To create the instance without running its start function,
+    /// use [`Self::instantiate_no_start`].
     ///
     /// See <https://webassembly.github.io/spec/core/exec/modules.html#exec-instantiation>
     pub fn instantiate(store: &mut Store, module: &Module, imports: Option<&Imports>) -> Result<Self> {
@@ -482,6 +499,9 @@ impl ModuleInstance {
     }
 
     /// Get a typed function export by name.
+    ///
+    /// The requested parameter and result types must match the export's
+    /// WebAssembly signature.
     ///
     /// ## Example
     /// ```rust

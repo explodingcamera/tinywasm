@@ -27,7 +27,7 @@ fn write_typed_params(params: &mut [WasmValue], mut values: impl Iterator<Item =
     Ok(())
 }
 
-/// A handle to a function instance in a store.
+/// An untyped handle to a Wasm or host function in a store.
 ///
 /// See <https://webassembly.github.io/spec/core/exec/runtime.html#function-instances>
 #[derive(Clone)]
@@ -226,7 +226,7 @@ impl Function {
     }
 }
 
-/// A typed function handle.
+/// A typed function handle
 ///
 /// Parameter and result tuples are supported up to arity 20. Use
 /// [`crate::ModuleInstance::func_untyped`] for larger signatures.
@@ -238,7 +238,7 @@ pub struct FunctionTyped<P, R> {
 }
 
 impl<P: IntoWasmValues, R: FromWasmValues> FunctionTyped<P, R> {
-    /// Call a typed function
+    /// Call the function synchronously in its owning store.
     pub fn call(&self, store: &mut Store, params: P) -> Result<R> {
         self.func.item.validate_store(store)?;
         let mut store = store.enter_execution()?;
