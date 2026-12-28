@@ -38,6 +38,7 @@ impl TableInstance {
 
     #[inline(never)]
     #[cold]
+    #[optimize(size)]
     fn trap_oob(&self, _addr: usize, _len: usize) -> Trap {
         crate::log::debug!("out of bounds table access: offset={}, len={}, max={}", _addr, _len, self.elements.len());
         crate::Trap::TableOutOfBounds

@@ -64,6 +64,7 @@ impl MemValue<16> for Value128 {
 }
 
 #[cold]
+#[optimize(size)]
 pub(crate) fn memory_oob(_offset: usize, _len: usize, _max: usize) -> crate::Trap {
     crate::log::debug!("out of bounds memory access: offset={}, len={}, max={}", _offset, _len, _max);
     crate::Trap::MemoryOutOfBounds

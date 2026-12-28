@@ -47,6 +47,7 @@ pub enum CliError {
 pub(crate) type Result<T> = std::result::Result<T, CliError>;
 
 impl fmt::Display for CliError {
+    #[optimize(size)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadInput { path, .. } if path == "-" => f.write_str("failed to read stdin"),
@@ -73,6 +74,7 @@ impl fmt::Display for CliError {
 }
 
 impl fmt::Debug for CliError {
+    #[optimize(size)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // A Result returned from main prints its error using Debug.
         fmt::Display::fmt(self, f)?;

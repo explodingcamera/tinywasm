@@ -454,26 +454,27 @@ impl<'store> Executor<'store> {
         self.exec_cmp_local_local::<T>(operand.b(), operand.c(), packed.op).then_some(operand.target() as usize)
     }
 
+    // Wrapping u128 arithmetic lets LLVM emit i64.add128 and i64.sub128 with Wasm +wide-arithmetic.
     fn exec_i64_add128(&mut self, b_hi: i64) -> i64 {
         let b_lo = i64::stack_pop(&mut self.value_stack);
         let a_hi = i64::stack_pop(&mut self.value_stack);
         let a_lo = i64::stack_pop(&mut self.value_stack);
-        let lo = a_lo.wrapping_add(b_lo);
-        let carry = u64::from((lo as u64) < (a_lo as u64));
-        let hi = a_hi.wrapping_add(b_hi).wrapping_add(carry as i64);
-        i64::stack_push(&mut self.value_stack, lo);
-        hi
+        let a = (u128::from(a_hi as u64) << 64) | u128::from(a_lo as u64);
+        let b = (u128::from(b_hi as u64) << 64) | u128::from(b_lo as u64);
+        let sum = a.wrapping_add(b);
+        i64::stack_push(&mut self.value_stack, sum as i64);
+        (sum >> 64) as i64
     }
 
     fn exec_i64_sub128(&mut self, b_hi: i64) -> i64 {
         let b_lo = i64::stack_pop(&mut self.value_stack);
         let a_hi = i64::stack_pop(&mut self.value_stack);
         let a_lo = i64::stack_pop(&mut self.value_stack);
-        let lo = a_lo.wrapping_sub(b_lo);
-        let borrow = u64::from((a_lo as u64) < (b_lo as u64));
-        let hi = a_hi.wrapping_sub(b_hi).wrapping_sub(borrow as i64);
-        i64::stack_push(&mut self.value_stack, lo);
-        hi
+        let a = (u128::from(a_hi as u64) << 64) | u128::from(a_lo as u64);
+        let b = (u128::from(b_hi as u64) << 64) | u128::from(b_lo as u64);
+        let difference = a.wrapping_sub(b);
+        i64::stack_push(&mut self.value_stack, difference as i64);
+        (difference >> 64) as i64
     }
 
     fn exec_i64_mul_wide_s(&mut self, rhs: i64) -> i64 {
@@ -928,24 +929,19 @@ impl<'store> Executor<'store> {
     }
 
     /// Identifies result lanes at an immediate call continuation.
-    fn continuation_result_lanes(&self) -> u8 {
+    fn continuation_result_lanes(&self, previous: &Instruction) -> u8 {
         // Calls seal the emitter window. Binding a label or adding a checkpoint
         // materializes results before its destination, so no other entry edge can
         // target the immediate continuation of a call with scalar results.
-        let previous = self.cf.instr_ptr.checked_sub(1).and_then(|ip| self.instructions().get(ip));
         let type_addr = match previous {
-            Some(Instruction::Call(index)) => self.code.funcs.type_addr(self.module.resolve_func_addr(*index)),
-            Some(Instruction::CallLocal(index) | Instruction::CallLocalWithLocal32(_, index)) => {
+            Instruction::Call(index) => self.code.funcs.type_addr(self.module.resolve_func_addr(*index)),
+            Instruction::CallLocal(index) | Instruction::CallLocalWithLocal32(_, index) => {
                 self.code.funcs.type_addr(self.module.resolve_local_func_addr(*index))
             }
-            Some(Instruction::CallSelf | Instruction::CallSelfWithLocal32(_)) => {
-                self.code.funcs.type_addr(self.cf.func_addr)
-            }
-            Some(Instruction::CallIndirect(arg)) => {
-                self.module.resolve_type_addr(arg.indices.resolve(&self.func.data).a())
-            }
-            Some(Instruction::CallIndirectInline(arg)) => self.module.resolve_type_addr(arg.type_index),
-            Some(Instruction::CallRef(arg)) => self.module.resolve_type_addr(arg.type_index),
+            Instruction::CallSelf | Instruction::CallSelfWithLocal32(_) => self.code.funcs.type_addr(self.cf.func_addr),
+            Instruction::CallIndirect(arg) => self.module.resolve_type_addr(arg.indices.resolve(&self.func.data).a()),
+            Instruction::CallIndirectInline(arg) => self.module.resolve_type_addr(arg.type_index),
+            Instruction::CallRef(arg) => self.module.resolve_type_addr(arg.type_index),
             _ => return 0,
         };
         let results = self.state.get_canonical_func_type(type_addr).results();
@@ -958,20 +954,22 @@ impl<'store> Executor<'store> {
     fn resume_accumulators(&mut self) -> (u32, u64, Value128) {
         // Only local-copy branch forwarding can suspend immediately after a local read.
         // Ordinary bindings materialize its result before recording their destination.
-        if let Some(instruction) = self.cf.instr_ptr.checked_sub(1).and_then(|ip| self.instructions().get(ip))
-            && let (
-                InstructionEffects::Operands { inputs, output: Some(lane) },
-                InstructionValueEffect::Read(ValueSource::Local(local)),
-            ) = instruction.lowering_effects()
-            && inputs == ValueLanes::EMPTY
-        {
-            return match lane {
-                ValueLane::S32 => (Value32::local_get(&self.value_stack, &self.cf, local), 0, Value128::default()),
-                ValueLane::S64 => (0, Value64::local_get(&self.value_stack, &self.cf, local), Value128::default()),
-                ValueLane::S128 => (0, 0, Value128::local_get(&self.value_stack, &self.cf, local)),
-            };
+        let Some(previous) = self.cf.instr_ptr.checked_sub(1).and_then(|ip| self.instructions().get(ip)) else {
+            return (0, 0, Value128::default());
+        };
+        match previous {
+            Instruction::LocalGet32(local) => {
+                return (Value32::local_get(&self.value_stack, &self.cf, *local), 0, Value128::default());
+            }
+            Instruction::LocalGet64(local) => {
+                return (0, Value64::local_get(&self.value_stack, &self.cf, *local), Value128::default());
+            }
+            Instruction::LocalGet128(local) => {
+                return (0, 0, Value128::local_get(&self.value_stack, &self.cf, *local));
+            }
+            _ => {}
         }
-        let lanes = self.continuation_result_lanes();
+        let lanes = self.continuation_result_lanes(previous);
         let acc32 = if lanes & 1 != 0 { Value32::stack_pop(&mut self.value_stack) } else { 0 };
         let acc64 = if lanes & 2 != 0 { Value64::stack_pop(&mut self.value_stack) } else { 0 };
         (acc32, acc64, Value128::default())
@@ -1655,7 +1653,8 @@ impl<'store> Executor<'store> {
         };
         let memory = arg.resolve(&self.func.data);
         let mem_addr = self.mem_addr(memory.memory());
-        let width = if op == AtomicWaitOp::Wait64 { 8 } else { 4 };
+        let is_64 = op == AtomicWaitOp::Wait64;
+        let width = if is_64 { 8 } else { 4 };
         let addr = self.state.with_atomic_memory(mem_addr, |mem, kind| {
             let base = self.value_stack.pop_memory_operand(kind.arch())?;
             let addr = cold_err!(mem.effective_addr::<1>(base, memory.offset()))?;
@@ -1683,8 +1682,7 @@ impl<'store> Executor<'store> {
             let shared = &self.state.shared_memories[(mem_addr & !crate::store::SHARED_MEM_BIT) as usize];
             let result = match op {
                 AtomicWaitOp::Notify => shared.notify(addr, value as u32),
-                AtomicWaitOp::Wait32 => shared.wait::<4>(addr, value, timeout)?,
-                AtomicWaitOp::Wait64 => shared.wait::<8>(addr, value, timeout)?,
+                AtomicWaitOp::Wait32 | AtomicWaitOp::Wait64 => shared.wait(addr, value, timeout, is_64)?,
             };
             u32::stack_push(&mut self.value_stack, result);
             return Ok(());

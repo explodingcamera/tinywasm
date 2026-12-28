@@ -56,15 +56,11 @@ macro_rules! impl_float_ops {
                 /// Truncates to an integer, trapping on NaNs and out-of-range results.
                 #[inline]
                 pub(crate) fn $name(value: Float) -> Result<$to, Trap> {
-                    if value.is_nan() {
-                        core::hint::cold_path();
-                        return Err(Trap::InvalidConversionToInteger);
+                    if value > $min && value < <$to>::MAX as Float + 1.0 {
+                        return Ok(value as $to);
                     }
-                    if value <= $min || value >= <$to>::MAX as Float + 1.0 {
-                        core::hint::cold_path();
-                        return Err(Trap::IntegerOverflow);
-                    }
-                    Ok(value as $to)
+                    core::hint::cold_path();
+                    if value.is_nan() { Err(Trap::InvalidConversionToInteger) } else { Err(Trap::IntegerOverflow) }
                 }
             };
         }
@@ -144,13 +140,8 @@ macro_rules! impl_float_ops {
             match lhs.partial_cmp(&rhs) {
                 Some(core::cmp::Ordering::Less) => lhs,
                 Some(core::cmp::Ordering::Greater) => rhs,
-                Some(core::cmp::Ordering::Equal) => {
-                    if lhs.is_sign_negative() && rhs.is_sign_positive() {
-                        lhs
-                    } else {
-                        rhs
-                    }
-                }
+                // Equal values differ in bits only for signed zeros. Prefer negative zero.
+                Some(core::cmp::Ordering::Equal) => Float::from_bits(lhs.to_bits() | rhs.to_bits()),
                 #[cfg(not(feature = "canonicalize-nans"))]
                 None => lhs + rhs,
                 #[cfg(feature = "canonicalize-nans")]
@@ -164,13 +155,8 @@ macro_rules! impl_float_ops {
             match lhs.partial_cmp(&rhs) {
                 Some(core::cmp::Ordering::Greater) => lhs,
                 Some(core::cmp::Ordering::Less) => rhs,
-                Some(core::cmp::Ordering::Equal) => {
-                    if lhs.is_sign_negative() && rhs.is_sign_positive() {
-                        rhs
-                    } else {
-                        lhs
-                    }
-                }
+                // Equal values differ in bits only for signed zeros. Prefer positive zero.
+                Some(core::cmp::Ordering::Equal) => Float::from_bits(lhs.to_bits() & rhs.to_bits()),
                 #[cfg(not(feature = "canonicalize-nans"))]
                 None => lhs + rhs,
                 #[cfg(feature = "canonicalize-nans")]

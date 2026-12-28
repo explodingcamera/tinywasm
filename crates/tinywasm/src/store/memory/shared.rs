@@ -100,13 +100,15 @@ impl MemoryShared {
     }
 
     /// Waits until notified or the signed nanosecond timeout expires.
-    pub(crate) fn wait<const N: usize>(&self, addr: usize, expected: u64, timeout: i64) -> Result<u32, Trap> {
+    pub(crate) fn wait(&self, addr: usize, expected: u64, timeout: i64, is_64: bool) -> Result<u32, Trap> {
         let waiter = {
             let guard = self.lock();
-            let bytes = guard.inner.read_fixed::<N>(addr)?;
-            let mut value = [0u8; 8];
-            value[..N].copy_from_slice(bytes);
-            if u64::from_le_bytes(value) != expected {
+            let value = if is_64 {
+                u64::from_le_bytes(*guard.inner.read_fixed::<8>(addr)?)
+            } else {
+                u64::from(u32::from_le_bytes(*guard.inner.read_fixed::<4>(addr)?))
+            };
+            if value != expected {
                 return Ok(1);
             }
             if timeout == 0 {

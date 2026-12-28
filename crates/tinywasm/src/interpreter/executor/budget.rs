@@ -97,7 +97,9 @@ impl Executor<'_> {
                 return Ok(self.outcome);
             }
         } else if self.budget.exhausted(*self.execution_fuel) {
-            self.materialize_scalars(self.continuation_result_lanes(), acc32, acc64);
+            let previous = self.cf.instr_ptr.checked_sub(1).and_then(|ip| self.instructions().get(ip));
+            let lanes = previous.map_or(0, |instruction| self.continuation_result_lanes(instruction));
+            self.materialize_scalars(lanes, acc32, acc64);
             self.suspend(self.cf.instr_ptr);
             return Ok(self.outcome);
         }
