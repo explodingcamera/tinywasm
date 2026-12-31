@@ -8,11 +8,16 @@ publish = false
 harness = false
 name = "suite"
 
+[[bench]]
+harness = false
+name = "scaling"
+
 [dependencies]
 tinywasm = { workspace = true, features = ["full", "nightly", "simd-intrinsics", "std"] }
 
 [dev-dependencies]
 criterion.workspace = true
+wat.workspace = true
 
 [lints]
 workspace = true
