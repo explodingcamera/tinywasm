@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
+    mem::DropGuard,
     ptr,
     rc::Rc,
 };
@@ -92,13 +93,7 @@ impl StoreState {
         if self.busy.replace(true) {
             return Err(tinywasm::Error::Other("store is already borrowed".into()));
         }
-        struct Reset<'a>(&'a Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _reset = Reset(&self.busy);
+        let _reset = DropGuard::new(&self.busy, |busy| busy.set(false));
         // SAFETY: the store is thread-confined. `busy` excludes simultaneous access.
         // During C callbacks, only the explicitly suspended FuncContext is reborrowed,
         // never the original Store pointer. The guard ends the reborrow before reuse.
@@ -120,22 +115,14 @@ impl StoreState {
                 observer(env, 2, &snapshot);
             }
         }
-        struct Restore<'a> {
-            state: &'a StoreState,
-            active: *mut FuncContext<'static>,
-            busy: bool,
-        }
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.state.active.set(self.active);
-                self.state.busy.set(self.busy);
-            }
-        }
         // Erasure is confined to this dynamic extent. `action` cannot retain a Rust
         // reference to context, and context is not touched until the old pointer is restored.
         let active = self.active.replace((context as *mut FuncContext<'_>).cast());
         let busy = self.busy.replace(false);
-        let _restore = Restore { state: self, active, busy };
+        let _restore = DropGuard::new((active, busy), |(active, busy)| {
+            self.active.set(active);
+            self.busy.set(busy);
+        });
         action()
     }
 

@@ -195,6 +195,7 @@ pub enum ParseError {
 
 impl Display for ParseError {
     #[cfg(not(feature = "debug"))]
+    #[optimize(size)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::InvalidType => "invalid type",
@@ -219,6 +220,7 @@ impl Display for ParseError {
     }
 
     #[cfg(feature = "debug")]
+    #[optimize(size)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidType => write!(f, "invalid type"),

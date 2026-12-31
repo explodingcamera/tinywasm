@@ -80,6 +80,7 @@ impl State {
     #[cfg(feature = "std")]
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn with_shared_memory<R>(&self, addr: MemAddr, body: impl FnOnce(&mut MemoryStorage, MemoryType) -> R) -> R {
         let mut guard = self.get_shared_mem(addr).lock();
         let kind = guard.kind;
@@ -129,6 +130,7 @@ impl State {
     #[cfg(feature = "std")]
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn with_shared_memory_at<const N: usize, R>(
         &self,
         addr: MemAddr,

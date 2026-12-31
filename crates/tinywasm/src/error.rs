@@ -299,6 +299,7 @@ impl From<Trap> for Error {
 
 impl Display for Error {
     #[cfg(not(feature = "debug"))]
+    #[optimize(size)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             #[cfg(feature = "parser")]
@@ -322,6 +323,7 @@ impl Display for Error {
     }
 
     #[cfg(feature = "debug")]
+    #[optimize(size)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             #[cfg(feature = "parser")]

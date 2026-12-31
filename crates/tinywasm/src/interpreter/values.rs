@@ -249,7 +249,7 @@ pub(crate) trait BinOpExt<T>: Copy {
 }
 
 impl BinOpExt<Value128> for VectorBinOp {
-    #[inline(always)]
+    #[cfg_attr(tw_tail_calls, inline(always))]
     fn exec(self, lhs: Value128, rhs: Value128) -> Value128 {
         match self {
             Self::And => lhs.v128_and(rhs),

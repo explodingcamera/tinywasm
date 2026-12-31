@@ -24,7 +24,6 @@ impl Executor<'_> {
     instruction_handlers!(define_stable_dispatch);
 
     /// Dispatches across all instances until completion, suspension, a host call, or an error.
-    #[inline(always)]
     pub(super) fn dispatch(&mut self, mut acc32: u32, mut acc64: u64, mut acc128: Value128) -> ExecResult<()> {
         let mut instructions = self.instructions();
         let mut instr_ptr = self.cf.instr_ptr;
