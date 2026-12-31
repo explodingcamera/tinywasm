@@ -10,7 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [features]
-# fuzz the match-loop dispatch used on stable instead of nightly tail calls
+# Without `nightly`, the match loop used on stable is fuzzed.
 default = ["nightly"]
 nightly = ["tinywasm/nightly"]
 tail-calls = ["tinywasm/nightly-tail-calls"]

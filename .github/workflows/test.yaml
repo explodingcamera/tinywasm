@@ -29,6 +29,25 @@ jobs:
       - run: make -C crates/c-api test
       - run: make -C crates/c-api test TINYWASM_C_API_PREFIX=test_ TARGET_DIR=../../target/c-api-prefixed
 
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [execute, typed_calls]
+        features: ["", "--features tail-calls"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: nightly
+          rustflags: ""
+          build-warnings: warn
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz run ${{ matrix.target }} --no-default-features ${{ matrix.features }} -- -max_total_time=60 -max_len=4096
+
   run-tests:
     strategy:
       matrix:

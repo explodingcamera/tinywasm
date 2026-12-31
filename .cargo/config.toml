@@ -1,4 +1,5 @@
 [alias]
+bench-scaling = "bench -p bench --bench scaling"
 bench-suite = "bench -p bench --bench suite --"
 cli = "run -p tinywasm-cli --bin tinywasm --release --"
 coremark = "run --release -p bench -- coremark"
