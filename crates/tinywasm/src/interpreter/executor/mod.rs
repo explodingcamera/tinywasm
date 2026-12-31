@@ -931,8 +931,9 @@ impl<'store> Executor<'store> {
     /// Identifies result lanes at an immediate call continuation.
     fn continuation_result_lanes(&self, previous: &Instruction) -> u8 {
         // Calls seal the emitter window. Binding a label or adding a checkpoint
-        // materializes results before its destination, so no other entry edge can
-        // target the immediate continuation of a call with scalar results.
+        // materializes results before its destination, or separates it from a call whose
+        // results were dropped, so no other entry edge can target the immediate
+        // continuation of a call with scalar results.
         let type_addr = match previous {
             Instruction::Call(index) => self.code.funcs.type_addr(self.module.resolve_func_addr(*index)),
             Instruction::CallLocal(index) | Instruction::CallLocalWithLocal32(_, index) => {

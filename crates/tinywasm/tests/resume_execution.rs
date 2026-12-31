@@ -55,6 +55,37 @@ fn local_update_branches_resume() -> Result<()> {
 }
 
 #[test]
+fn label_after_dropped_call_result_resumes() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module
+          (tag $tag)
+          (func $zero (result i32) (i32.const 0))
+          (func $throw (result i32) (throw $tag))
+          (func (export "branch") (result i32)
+            (if (call $zero) (then (drop (call $zero))))
+            (i32.const 7))
+          (func (export "catch") (result i32)
+            (block $caught (try_table (catch_all $caught) (drop (call $throw))))
+            (i32.const 7)))"#,
+    )
+    .expect("valid dropped result fixture");
+    let module = tinywasm::parse_bytes(&wasm)?;
+    let mut store = tinywasm::Store::default();
+    let instance = ModuleInstance::instantiate(&mut store, &module, None)?;
+    for name in ["branch", "catch"] {
+        let function = instance.func::<(), i32>(&store, name)?;
+        let mut execution = function.call_resumable(&mut store, ())?;
+        let result = loop {
+            if let ExecProgress::Completed(result) = execution.resume_with_fuel(1)? {
+                break result;
+            }
+        };
+        assert_eq!(result, 7, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn typed_resume_matches_non_budgeted_call() -> Result<()> {
     let wasm = wat::parse_str(FIBONACCI_WAT).expect("valid Fibonacci fixture");
     let module = tinywasm::parse_bytes(&wasm)?;

@@ -33,6 +33,7 @@ This release introduces accumulator registers and improves both instruction disp
 
 ### Fixed
 
+- Fix a panic when resuming at a label that directly follows a call with a dropped result.
 - Restore store state after a panic in a function call, allowing subsequent calls and preventing invalid resumption.
 - Reject imported memories without a declared maximum when the importing module requires one.
 - Fix `tinywasm-wasi` compilation on Windows.

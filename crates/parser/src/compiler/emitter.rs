@@ -163,6 +163,8 @@ pub(crate) struct Emitter<'a> {
     pending: PendingTail,
     checkpoint_start: usize,
     checkpoint_interval: usize,
+    /// End of the last call that returned a scalar in an accumulator.
+    result_call_end: usize,
     select: bool,
     values: ValueTracker,
     self_func_addr: u32,
@@ -196,6 +198,7 @@ impl<'a> Emitter<'a> {
             pending: PendingTail::new(),
             checkpoint_start: 0,
             checkpoint_interval: options.checkpoint_interval(),
+            result_call_end: 0,
             select: options.optimize(),
             values: ValueTracker::default(),
             self_func_addr: context.self_func_addr,
@@ -231,6 +234,10 @@ impl<'a> Emitter<'a> {
         self.seal_jump()?;
         self.commit(self.pending.len)?;
         self.values.spill_all(&mut self.instructions);
+        // A resumed call continuation takes its result from the stack, but a branch here has none to take.
+        if self.result_call_end != 0 && self.result_call_end == self.instructions.len() {
+            self.instructions.push(Instruction::Checkpoint);
+        }
         let offset =
             u32::try_from(self.instructions.len()).map_err(|_| ParseError::Other("function body is too large"))?;
         let binding = self.relocation.labels.get_mut(label.0).ok_or(ParseError::Other("unknown label"))?;
@@ -327,6 +334,9 @@ impl<'a> Emitter<'a> {
         self.instructions.push(instruction);
         if self.instructions.len() > u32::MAX as usize {
             return Err(ParseError::Other("function body is too large"));
+        }
+        if outputs.iter().any(|lane| *lane != ValueLane::S128) {
+            self.result_call_end = self.instructions.len();
         }
         self.values.call_results(outputs);
         Ok(())
