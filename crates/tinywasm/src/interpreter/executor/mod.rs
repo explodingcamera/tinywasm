@@ -9,7 +9,7 @@ use crate::engine::{Config, FuelPolicy};
 use crate::interpreter::Value128;
 #[cfg(feature = "std")]
 use crate::store::SHARED_MEM_BIT;
-use crate::store::{Code, MemoryStorage, State};
+use crate::store::{Code, MemoryStorage, State, WasmFunctionInstance};
 use crate::*;
 
 mod budget;
@@ -616,10 +616,14 @@ impl<'store> Executor<'store> {
             return;
         }
 
-        let wasm_func = self.code.funcs.wasm(self.cf.func_addr);
-        self.func = &wasm_func.func;
-        if wasm_func.owner != self.module.id() {
-            self.module = &self.code.instances[wasm_func.owner as usize];
+        self.switch_to_function(self.code.funcs.wasm(self.cf.func_addr));
+    }
+
+    #[inline(always)]
+    fn switch_to_function(&mut self, function: &'store WasmFunctionInstance) {
+        self.func = &function.func;
+        if function.owner != self.module.id() {
+            self.module = &self.code.instances[function.owner as usize];
             self.mem0 = self.module.mem0_addr();
         }
     }
@@ -673,9 +677,19 @@ impl<'store> Executor<'store> {
         return_instr_ptr: usize,
         arguments: ScalarValues,
     ) -> ExecResult<ExecFlow> {
-        if !self.code.funcs.is_host(func_addr) {
-            return self.exec_call_wasm::<TAIL, false>(func_addr, return_instr_ptr, arguments);
+        if let Some(function) = self.code.funcs.get_wasm(func_addr) {
+            return self.exec_call_wasm::<TAIL, false>(func_addr, function, return_instr_ptr, arguments);
         }
+        self.exec_call_host::<TAIL>(func_addr, return_instr_ptr, arguments)
+    }
+
+    #[inline]
+    fn exec_call_host<const TAIL: bool>(
+        &mut self,
+        func_addr: FuncAddr,
+        return_instr_ptr: usize,
+        arguments: ScalarValues,
+    ) -> ExecResult<ExecFlow> {
         let mut caller = self.cf;
         caller.instr_ptr = return_instr_ptr;
         self.outcome =
@@ -702,7 +716,7 @@ impl<'store> Executor<'store> {
     ) -> ExecResult<ExecFlow> {
         self.charge_call_fuel(FUEL_COST_CALL_TOTAL);
         let addr = self.module.resolve_local_func_addr(ordinal);
-        self.exec_call_wasm::<TAIL, true>(addr, return_instr_ptr, arguments)
+        self.exec_call_wasm::<TAIL, true>(addr, self.code.funcs.wasm(addr), return_instr_ptr, arguments)
     }
 
     fn exec_call_self(&mut self, return_instr_ptr: usize, arguments: ScalarValues) -> ExecResult<()> {
@@ -750,6 +764,7 @@ impl<'store> Executor<'store> {
         self.cf.instr_ptr = 0;
     }
 
+    #[inline(always)]
     fn exec_call_indirect<const TAIL: bool>(
         &mut self,
         type_index: TypeAddr,
@@ -784,6 +799,7 @@ impl<'store> Executor<'store> {
         )
     }
 
+    #[inline(always)]
     fn exec_typed_call<const TAIL: bool>(
         &mut self,
         func_addr: FuncAddr,
@@ -792,8 +808,13 @@ impl<'store> Executor<'store> {
         mut arguments: ScalarValues,
         reload_argument: Option<ValueLane>,
     ) -> ExecResult<ExecFlow> {
-        let type_addr = self.code.funcs.type_addr(func_addr);
-        if !self.state.type_addr_is_subtype(type_addr, expected_type_addr) {
+        let function = self.code.funcs.get_wasm(func_addr);
+        let type_addr = match function {
+            Some(function) => function.type_addr,
+            None => self.code.funcs.host(func_addr).type_addr,
+        };
+        // Callees almost always have the exact type. Keep the supertype walk off that path.
+        if type_addr != expected_type_addr && cold!(!self.state.type_addr_is_subtype(type_addr, expected_type_addr)) {
             #[cfg(feature = "debug")]
             crate::log::debug!(
                 "indirect call type mismatch: expected={:?}, actual={:?}",
@@ -810,17 +831,21 @@ impl<'store> Executor<'store> {
             None => {}
             Some(ValueLane::S128) => unreachable!("vector call selector"),
         }
-        self.exec_call_resolved::<TAIL>(func_addr, return_instr_ptr, arguments)
+        match function {
+            Some(function) => self.exec_call_wasm::<TAIL, false>(func_addr, function, return_instr_ptr, arguments),
+            None => self.exec_call_host::<TAIL>(func_addr, return_instr_ptr, arguments),
+        }
     }
 
     #[inline(always)]
     fn exec_call_wasm<const TAIL: bool, const LOCAL: bool>(
         &mut self,
         func_addr: FuncAddr,
+        function: &'store WasmFunctionInstance,
         return_instr_ptr: usize,
         arguments: ScalarValues,
     ) -> ExecResult<ExecFlow> {
-        let func = &self.code.funcs.wasm(func_addr).func;
+        let func = &function.func;
         let (params, locals, max_stack) = (func.params, func.locals, func.max_stack);
         self.materialize_arguments(params, arguments);
         let locals_base = if TAIL {
@@ -831,12 +856,11 @@ impl<'store> Executor<'store> {
             self.call_stack.push(self.cf, return_instr_ptr);
             locals_base
         };
-        let frame = CallFrame::new(func_addr, locals_base);
+        self.cf = CallFrame::new(func_addr, locals_base);
         if LOCAL {
-            self.cf = frame;
             self.func = func;
         } else {
-            self.switch_to_frame(frame);
+            self.switch_to_function(function);
         }
         Ok(ExecFlow::Jump(0))
     }
