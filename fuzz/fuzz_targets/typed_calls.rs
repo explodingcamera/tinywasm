@@ -38,7 +38,7 @@ struct Input {
 struct TypeInput {
     joins_previous_group: bool,
     is_final: bool,
-    /// Distance to the supertype, if that type is open.
+    /// Distance to where the search for an open supertype starts.
     supertype: Option<u8>,
     signature: u8,
     /// Adds a parameter that refers to an earlier type.
@@ -67,9 +67,16 @@ struct CallInput {
     kind: CallKind,
     tail: bool,
     constant_index: bool,
-    ty: u8,
+    ty: CallType,
     index: u8,
     argument: u8,
+}
+
+#[derive(Arbitrary, Clone, Copy, Debug)]
+enum CallType {
+    Any(u8),
+    /// A supertype of the called function, this many steps up.
+    Ancestor(u8),
 }
 
 #[derive(Arbitrary, Clone, Copy, Debug, PartialEq)]
@@ -131,13 +138,13 @@ impl Program {
             let home = if function.home == Home::Host && !plain { Home::Main } else { function.home };
             // An element that is not filled yet would allow recursion.
             let next = function.next.filter(|_| home != Home::Host && !table.is_empty());
-            let next = next.map(|call| Call::new(&call, types.len(), table.len()));
+            let next = next.map(|call| Call::new(&call, &types, &functions, &table, table.len()));
             functions.push(Function { home, ty, locals: function.locals.map(|count| count % 7), next });
             table.push(function.in_table.then_some(functions.len() - 1));
         }
         let calls = input.calls.iter().take(MAX_CALLS);
         // One index past the end is out of bounds.
-        let calls = calls.map(|call| Call::new(call, types.len(), table.len() + 1)).collect();
+        let calls = calls.map(|call| Call::new(call, &types, &functions, &table, table.len() + 1)).collect();
         Some(Self { types, functions, table, calls })
     }
 
@@ -227,7 +234,8 @@ impl Program {
         let locals = locals.flat_map(|(count, ty)| std::iter::repeat_n(ty, *count as usize)).collect::<Vec<_>>();
         writeln!(wat, "(local {})", locals.join(" ")).unwrap();
 
-        write!(wat, "(i32.const {}) (global.get $value) i32.add (i32.load (i32.const 0)) i32.add\n", tag(index)).unwrap();
+        write!(wat, "(i32.const {}) (global.get $value) i32.add (i32.load (i32.const 0)) i32.add\n", tag(index))
+            .unwrap();
         for (index, ty) in ty.signature.iter().enumerate() {
             writeln!(wat, "(local.get {index}) {} i32.add", to_i32(value_type(*ty))).unwrap();
         }
@@ -252,7 +260,8 @@ impl Program {
     }
 
     fn write_call(&self, wat: &mut String, call: &Call, index: &str) {
-        let index = if call.constant_index || index.is_empty() { format!("(i32.const {})", call.index) } else { index.into() };
+        let index =
+            if call.constant_index || index.is_empty() { format!("(i32.const {})", call.index) } else { index.into() };
         if call.kind != CallKind::Test {
             for (index, ty) in self.types[call.ty].signature.iter().enumerate() {
                 writeln!(wat, "{}", constant(value_type(*ty), call.argument + index as i32)).unwrap();
@@ -352,13 +361,21 @@ impl Program {
 }
 
 impl Call {
-    fn new(input: &CallInput, types: usize, elements: usize) -> Self {
+    fn new(input: &CallInput, types: &[Type], functions: &[Function], table: &[Option<usize>], indices: usize) -> Self {
+        let index = input.index as usize % indices;
+        let ty = match (input.ty, table.get(index).copied().flatten()) {
+            (CallType::Ancestor(steps), Some(function)) => {
+                let ancestors = std::iter::successors(Some(functions[function].ty), |ty| types[*ty].supertype);
+                ancestors.take(steps as usize + 1).last().unwrap()
+            }
+            (CallType::Any(ty) | CallType::Ancestor(ty), _) => ty as usize % types.len(),
+        };
         Self {
             kind: input.kind,
             tail: input.tail,
             constant_index: input.constant_index,
-            ty: input.ty as usize % types,
-            index: input.index as usize % elements,
+            ty,
+            index,
             argument: input.argument as i32,
         }
     }
@@ -372,8 +389,10 @@ fn build_types(input: &[TypeInput]) -> Option<Vec<Type>> {
             None => 0,
             Some(previous) => previous.group + !ty.joins_previous_group as usize,
         };
-        let supertype = ty.supertype.and_then(|distance| index.checked_sub(distance as usize % 8 + 1));
-        let supertype = supertype.filter(|supertype| !types[*supertype].is_final && types[*supertype].depth < MAX_DEPTH);
+        let supertype = ty.supertype.and_then(|distance| {
+            let end = index.saturating_sub(distance as usize % 8);
+            types[..end].iter().rposition(|ty| !ty.is_final && ty.depth < MAX_DEPTH)
+        });
         let (depth, signature, reference) = match supertype.map(|supertype| &types[supertype]) {
             Some(supertype) => (supertype.depth + 1, supertype.signature, supertype.reference),
             None => {

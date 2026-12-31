@@ -112,7 +112,10 @@ const PROBES: &[(&str, &str)] = &[
     ("global.get", "(global.get $number)"),
     ("i32.load", "(i32.load (i32.const 0))"),
     ("memory.size", "(memory.size)"),
-    ("throw", "(block $caught (result i32) (try_table (catch $tag $caught) (throw $tag (local.get $value))) (unreachable))"),
+    (
+        "throw",
+        "(block $caught (result i32) (try_table (catch $tag $caught) (throw $tag (local.get $value))) (unreachable))",
+    ),
 ];
 
 fn repeat(setup: &mut String, count: usize, body: &str) {

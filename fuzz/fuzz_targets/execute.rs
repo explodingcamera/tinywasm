@@ -6,7 +6,8 @@ use libfuzzer_sys::fuzz_target;
 
 use tinywasm::engine::Config as EngineConfig;
 use tinywasm::{
-    Engine, Error, ExecProgress, ExternItem, Function, ModuleInstance, RefValue, ResourceLimiter, Store, Trap, WasmValue,
+    Engine, Error, ExecProgress, ExternItem, Function, ModuleInstance, RefValue, ResourceLimiter, Store, Trap,
+    WasmValue,
 };
 use wasm_smith::Config;
 
