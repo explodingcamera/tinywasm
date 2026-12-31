@@ -37,6 +37,27 @@ fn main() -> tinywasm::Result<()> {
 
 See the [API docs](https://docs.rs/tinywasm) and [Cargo features](https://docs.rs/tinywasm/latest/tinywasm/#cargo-features).
 
+## External host-call scheduling
+
+Enable the `external-host-calls` Cargo feature to include this API. It is excluded from both
+`default` and `full`; disabled builds do not compile the continuation driver or its public types.
+
+`Function::call_resumable_with_host_calls` returns a `HostExecution` that stops before each
+host callback. On `HostExecProgress::HostCall`, obtain `host_call()` and either `invoke()` the
+registered synchronous callback or `complete(&results)` with externally produced values.
+Dropping the pending-call view leaves the call waiting; resuming does not replay it.
+
+An external adapter can own futures, register wakeups, and resume Wasm only when work is ready.
+It must cancel that work when its invocation is dropped. `PendingHostCall::with_context` gives
+the adapter access to host state and the calling module's exported memory and functions,
+including blocking calls to canonical ABI realloc and post-return functions. Arguments remain
+rooted across collection, and completion checks result types and store ownership.
+
+Component parsing, canonical ABI lowering, resource tables, and task scheduling remain outside
+the runtime. Each execution handle exclusively borrows its store; nested calls are synchronous.
+This seam does not implement the WASI 0.3 component concurrency model. The existing synchronous
+and fuel-only execution APIs use their existing drivers and dispatch paths.
+
 ## Command line
 
 You can call the same `add` function from the [CLI](./crates/cli/README.md):

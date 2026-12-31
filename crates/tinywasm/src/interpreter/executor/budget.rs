@@ -33,6 +33,8 @@ impl Executor<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn settle_error(&mut self, instr_ptr: usize, error: crate::Trap) -> crate::Trap {
+        #[cfg(feature = "diagnostics")]
+        self.debug_snapshot.capture(self.code, self.call_stack, self.cf, instr_ptr);
         self.charge_instructions(instr_ptr + 1);
         error
     }

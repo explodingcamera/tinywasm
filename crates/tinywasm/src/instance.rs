@@ -247,7 +247,16 @@ impl ModuleInstance {
         let id = store.next_module_instance_id();
         let mut addrs = crate::imports::ResolvedImports::new(store, module, &type_addrs, imports)?;
         let imported_funcs = addrs.funcs.len();
-        let local_funcs = store.init_funcs(&module.funcs, id, &module.func_type_idxs[imported_funcs..], &type_addrs);
+        #[cfg(feature = "diagnostics")]
+        let debug_first_index = imported_funcs as u32;
+        let local_funcs = store.init_funcs(
+            &module.funcs,
+            id,
+            #[cfg(feature = "diagnostics")]
+            debug_first_index,
+            &module.func_type_idxs[imported_funcs..],
+            &type_addrs,
+        );
         let func_addrs = ModuleAddresses { imports: addrs.funcs.into_boxed_slice(), locals: local_funcs };
         let tag_addrs = ModuleAddresses {
             imports: addrs.tags.into_boxed_slice(),

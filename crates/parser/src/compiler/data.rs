@@ -9,6 +9,9 @@ use tinywasm_types::*;
 /// Builds a function's operand pools, branch tables, and exception handlers.
 pub(super) struct FunctionDataBuilder {
     pub(super) lowering: LoweringContext,
+    /// Original Wasm offset of each instruction.
+    #[cfg(feature = "diagnostics")]
+    pub(super) source_offsets: Vec<u32>,
     pub(super) operands64: Vec<Operand64>,
     pub(super) operands128: Vec<Operand128>,
     pub(super) branch_table_targets: Vec<u32>,
@@ -22,6 +25,8 @@ impl FunctionDataBuilder {
     pub(super) fn new(deduplicate_operands: bool, lowering: LoweringContext) -> Self {
         Self {
             lowering,
+            #[cfg(feature = "diagnostics")]
+            source_offsets: Vec::new(),
             operands64: Vec::new(),
             operands128: Vec::new(),
             branch_table_targets: Vec::new(),
@@ -93,6 +98,8 @@ impl FunctionDataBuilder {
     /// Finalizes the operand pools, branch tables, and exception handlers.
     pub(super) fn finish(self) -> WasmFunctionData {
         WasmFunctionData {
+            #[cfg(feature = "diagnostics")]
+            source_offsets: self.source_offsets.into_boxed_slice(),
             operands64: self.operands64.into_boxed_slice(),
             operands128: self.operands128.into_boxed_slice(),
             branch_table_targets: self.branch_table_targets.into_boxed_slice(),

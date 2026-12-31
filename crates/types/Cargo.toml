@@ -11,6 +11,8 @@ keywords = ["wasm", "webassembly", "bytecode", "archive", "no-std"]
 categories = ["wasm", "encoding", "no-std"]
 
 [features]
+# Optional bounded diagnostic snapshots and original Wasm source offsets.
+diagnostics = []
 default = ["archive", "debug", "std"]
 
 # support serializing and deserializing twasm archives

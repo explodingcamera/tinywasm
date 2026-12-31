@@ -15,6 +15,9 @@ const LOOKBEHIND: usize = 6;
 /// Recent instructions that can still be rewritten.
 pub(crate) struct PendingTail {
     instructions: [Instruction; LOOKBEHIND + 1],
+    /// Original Wasm offsets of the pending instructions.
+    #[cfg(feature = "diagnostics")]
+    source_offsets: [u32; LOOKBEHIND + 1],
     len: usize,
 }
 
@@ -27,7 +30,12 @@ pub(crate) enum ValuePrefixRewrite {
 
 impl PendingTail {
     fn new() -> Self {
-        Self { instructions: [Instruction::Unreachable; LOOKBEHIND + 1], len: 0 }
+        Self {
+            instructions: [Instruction::Unreachable; LOOKBEHIND + 1],
+            #[cfg(feature = "diagnostics")]
+            source_offsets: [0; LOOKBEHIND + 1],
+            len: 0,
+        }
     }
 
     /// Copies at most seven pending instructions, including the incoming instruction.
@@ -48,6 +56,13 @@ impl PendingTail {
         let pending = &mut self.instructions[..self.len];
         let start = pending.len().checked_sub(N).expect("replacement exceeds pending tail");
         pending[start..start + M].copy_from_slice(&replacements);
+        #[cfg(feature = "diagnostics")]
+        {
+            // A fused instruction is attributed to the final operation (e.g. load),
+            // not an earlier operand producer. Call boundaries are never fused.
+            let offset = self.source_offsets[self.len - 1];
+            self.source_offsets[start..start + M].fill(offset);
+        }
         self.len = start + M;
     }
 
@@ -87,10 +102,16 @@ impl PendingTail {
         match action {
             ValuePrefixRewrite::Remove => {
                 self.instructions.copy_within(before + 1..self.len, before);
+                #[cfg(feature = "diagnostics")]
+                self.source_offsets.copy_within(before + 1..self.len, before);
                 self.len -= 1;
             }
             ValuePrefixRewrite::Replace(instruction) => self.instructions[before] = instruction,
-            ValuePrefixRewrite::MoveAfterValue => self.instructions[before..end].rotate_left(1),
+            ValuePrefixRewrite::MoveAfterValue => {
+                self.instructions[before..end].rotate_left(1);
+                #[cfg(feature = "diagnostics")]
+                self.source_offsets[before..end].rotate_left(1);
+            }
         }
         Some(operand)
     }
@@ -113,6 +134,8 @@ impl PendingTail {
                     return false;
                 }
                 self.instructions[start..end].rotate_left(1);
+                #[cfg(feature = "diagnostics")]
+                self.source_offsets[start..end].rotate_left(1);
                 return true;
             }
             if output.is_some() || !inputs.is_empty() {
@@ -159,6 +182,12 @@ impl RelocationScratch {
 /// Builds bytecode and keeps recent instructions available for rewriting.
 pub(crate) struct Emitter<'a> {
     instructions: Vec<Instruction>,
+    /// Original Wasm offset of the operator being lowered.
+    #[cfg(feature = "diagnostics")]
+    source_offset: u32,
+    /// Original Wasm offset of each committed instruction.
+    #[cfg(feature = "diagnostics")]
+    source_offsets: Vec<u32>,
     pub(crate) data: FunctionDataBuilder,
     pending: PendingTail,
     checkpoint_start: usize,
@@ -192,6 +221,10 @@ impl<'a> Emitter<'a> {
         };
         Self {
             instructions: Vec::with_capacity(body_size.min(1024)),
+            #[cfg(feature = "diagnostics")]
+            source_offset: 0,
+            #[cfg(feature = "diagnostics")]
+            source_offsets: Vec::new(),
             data: FunctionDataBuilder::new(options.deduplicate_operands(), lowering),
             pending: PendingTail::new(),
             checkpoint_start: 0,
@@ -205,6 +238,19 @@ impl<'a> Emitter<'a> {
             pending_jump: None,
             relocation,
         }
+    }
+
+    /// Records the original Wasm offset of the operator that is lowered next.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn set_source_offset(&mut self, position: u64) -> Result<()> {
+        self.source_offset = u32::try_from(position).map_err(|_| ParseError::Other("source offset exceeds u32"))?;
+        Ok(())
+    }
+
+    /// Attributes instructions committed since the last call to `offset`.
+    #[cfg(feature = "diagnostics")]
+    fn attribute(&mut self, offset: u32) {
+        self.source_offsets.resize(self.instructions.len(), offset);
     }
 
     /// Whether lowering may select optimized instruction and target forms.
@@ -231,6 +277,8 @@ impl<'a> Emitter<'a> {
         self.seal_jump()?;
         self.commit(self.pending.len)?;
         self.values.spill_all(&mut self.instructions);
+        #[cfg(feature = "diagnostics")]
+        self.attribute(self.source_offset);
         let offset =
             u32::try_from(self.instructions.len()).map_err(|_| ParseError::Other("function body is too large"))?;
         let binding = self.relocation.labels.get_mut(label.0).ok_or(ParseError::Other("unknown label"))?;
@@ -329,6 +377,8 @@ impl<'a> Emitter<'a> {
             return Err(ParseError::Other("function body is too large"));
         }
         self.values.call_results(outputs);
+        #[cfg(feature = "diagnostics")]
+        self.attribute(self.source_offset);
         Ok(())
     }
 
@@ -346,6 +396,10 @@ impl<'a> Emitter<'a> {
             return Err(ParseError::Other("function body is too large"));
         }
         self.pending.instructions[self.pending.len] = instruction;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.pending.source_offsets[self.pending.len] = self.source_offset;
+        }
         self.pending.len += 1;
         Ok(())
     }
@@ -455,6 +509,8 @@ impl<'a> Emitter<'a> {
         }
         for index in 0..count {
             let instruction = self.pending.instructions[index];
+            #[cfg(feature = "diagnostics")]
+            self.attribute(self.source_offset);
             self.checkpoint();
             if BRANCH && self.select && index + 1 == count {
                 copies = self.values.branch_copies(instruction, &self.data);
@@ -471,12 +527,16 @@ impl<'a> Emitter<'a> {
             } else {
                 self.values.emit(instruction, &mut self.instructions, self.select, &self.data);
             }
+            #[cfg(feature = "diagnostics")]
+            self.attribute(self.pending.source_offsets[index]);
         }
         // If only the oldest instruction was committed, shift the rest down.
         if count != self.pending.len {
             debug_assert_eq!(count, 1);
             debug_assert_eq!(self.pending.len, LOOKBEHIND + 1);
             self.pending.instructions.copy_within(1..=LOOKBEHIND, 0);
+            #[cfg(feature = "diagnostics")]
+            self.pending.source_offsets.copy_within(1..=LOOKBEHIND, 0);
         }
         self.pending.len -= count;
         if self.instructions.len().checked_add(self.pending.len).is_none_or(|len| len > u32::MAX as usize) {
@@ -587,6 +647,11 @@ impl<'a> Emitter<'a> {
             }
         }
         self.relocation.reset();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.attribute(self.source_offset);
+            self.data.source_offsets = self.source_offsets;
+        }
         Ok((self.instructions, self.data))
     }
 }

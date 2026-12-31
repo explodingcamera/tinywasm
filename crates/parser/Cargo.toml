@@ -11,6 +11,8 @@ keywords = ["wasm", "webassembly", "parser", "bytecode", "no-std"]
 categories = ["wasm", "parser-implementations", "compilers", "no-std"]
 
 [features]
+# Optional bounded diagnostic snapshots and original Wasm source offsets.
+diagnostics = ["tinywasm-types/diagnostics"]
 default = ["debug", "log", "parallel", "std", "validate"]
 
 # enable detailed error formatting and payload diagnostics
