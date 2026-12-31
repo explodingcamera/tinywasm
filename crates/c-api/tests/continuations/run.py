@@ -75,7 +75,7 @@ def client(source, exe, inc, lib=None, defines=()):
         cmd += ['/link', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF']
         if not san:
             cmd += ['/LTCG', '/Brepro']
-        cmd += ['ws2_32.lib', 'userenv.lib', 'bcrypt.lib', 'ntdll.lib', 'advapi32.lib', 'kernel32.lib']
+        cmd += ['ws2_32.lib', 'userenv.lib', 'bcrypt.lib', 'ntdll.lib', 'advapi32.lib', 'synchronization.lib', 'kernel32.lib']
     else:
         obj = exe.with_suffix('.o')
         cmd = [cc, '-std=c11', '-O1' if san else '-O3', '-g' if san else '-flto', '-Wall', '-Wextra', '-Werror', '-fvisibility=hidden', '-I'+str(inc), '-c', source, '-o', obj]

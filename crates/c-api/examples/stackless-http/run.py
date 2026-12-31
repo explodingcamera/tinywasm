@@ -50,8 +50,10 @@ def main():
                 '--root', root, '--build', build / 'runtime', '--feature', 'off', *flags,
                 stdout=f, stderr=subprocess.STDOUT)
         names = ('libiwasm.lib' if win else 'libiwasm.a') if wamr else ('tinywasm.lib' if win else 'libtinywasm.a')
-        matches = [path for path in (build / 'runtime' / 'runtime').rglob(names)
-                   if path.parent.name != 'deps']
+        artifacts = build / 'runtime' / 'runtime'
+        # Cargo keeps another copy of the archive under deps/ or build/<package>/.
+        matches = [path for path in artifacts.rglob(names)
+                   if path.parent.name != 'deps' and (wamr or 'build' not in path.relative_to(artifacts).parts)]
         if len(matches) != 1:
             raise RuntimeError(f'expected exactly one runtime archive: {matches}')
         library = matches[0]
