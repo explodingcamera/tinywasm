@@ -70,6 +70,8 @@ struct CallInput {
     ty: CallType,
     index: u8,
     argument: u8,
+    /// First makes the call in a block that drops the result. The block is entered or skipped.
+    dropped: Option<bool>,
 }
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
@@ -113,6 +115,7 @@ struct Call {
     ty: usize,
     index: usize,
     argument: i32,
+    dropped: Option<bool>,
 }
 
 struct Program {
@@ -138,6 +141,8 @@ impl Program {
             let home = if function.home == Home::Host && !plain { Home::Main } else { function.home };
             // An element that is not filled yet would allow recursion.
             let next = function.next.filter(|_| home != Home::Host && !table.is_empty());
+            // Repeating calls in every function of a chain would take exponential time.
+            let next = next.map(|call| CallInput { dropped: None, ..call });
             let next = next.map(|call| Call::new(&call, &types, &functions, &table, table.len()));
             functions.push(Function { home, ty, locals: function.locals.map(|count| count % 7), next });
             table.push(function.in_table.then_some(functions.len() - 1));
@@ -260,6 +265,12 @@ impl Program {
     }
 
     fn write_call(&self, wat: &mut String, call: &Call, index: &str) {
+        if let Some(entered) = call.dropped {
+            // The first word of the memory is set, the second is zero.
+            writeln!(wat, "(if (i32.load (i32.const {})) (then", if entered { 0 } else { 4 }).unwrap();
+            self.write_call(wat, &Call { tail: false, dropped: None, ..*call }, index);
+            wat.push_str("drop))\n");
+        }
         let index =
             if call.constant_index || index.is_empty() { format!("(i32.const {})", call.index) } else { index.into() };
         if call.kind != CallKind::Test {
@@ -377,6 +388,7 @@ impl Call {
             ty,
             index,
             argument: input.argument as i32,
+            dropped: input.dropped,
         }
     }
 }
