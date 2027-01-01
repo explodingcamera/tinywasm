@@ -60,7 +60,10 @@ impl Functions {
 
     #[inline]
     pub(crate) fn type_addr(&self, addr: FuncAddr) -> TypeAddr {
-        if self.is_host(addr) { self.host[Self::index(addr)].type_addr } else { self.wasm[Self::index(addr)].type_addr }
+        match self.get_wasm(addr) {
+            Some(function) => function.type_addr,
+            None => self.host(addr).type_addr,
+        }
     }
 
     pub(crate) fn contains(&self, addr: FuncAddr) -> bool {
@@ -74,6 +77,12 @@ impl Functions {
     pub(crate) fn wasm(&self, addr: FuncAddr) -> &WasmFunctionInstance {
         debug_assert!(!self.is_host(addr), "host address used for a Wasm function");
         &self.wasm[Self::index(addr)]
+    }
+
+    /// Gets a Wasm function, or `None` for the address of a host function.
+    #[inline(always)]
+    pub(crate) fn get_wasm(&self, addr: FuncAddr) -> Option<&WasmFunctionInstance> {
+        if self.is_host(addr) { None } else { Some(self.wasm(addr)) }
     }
 
     #[inline]
