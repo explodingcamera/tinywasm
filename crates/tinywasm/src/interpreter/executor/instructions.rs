@@ -1179,6 +1179,8 @@ macro_rules! instruction_handlers {
 
             // Specialized SIMD instructions
             I64x2RotlConst(shift) => *acc128 = acc128.i64x2_rotl(u32::from(*shift)),
+            I32x4Shuffle(lanes) => *acc128 = Value128::stack_pop(&mut executor.value_stack).i32x4_shuffle(*acc128, *lanes),
+            I64x2Shuffle(lanes) => *acc128 = Value128::stack_pop(&mut executor.value_stack).i64x2_shuffle(*acc128, *lanes),
 
             // Lowering-only instructions
             Checkpoint => return Ok(ExecFlow::Checkpoint(instr_ptr + 1)),

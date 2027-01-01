@@ -197,31 +197,22 @@ impl Value128 {
         simd_impl! {
             wasm => { Self::from_wasm_v128(wasm::i8x16_swizzle(self.to_wasm_v128(), s.to_wasm_v128())) }
             x86 => {
-                let a = self.0;
-                let idx = s.0;
-                let mask = idx.map(|j| if j < 16 { j & 0x0f } else { 0x80 });
-
-                // SAFETY: `a`, `mask`, and `out` are valid 16-byte buffers, and `_mm_loadu/_mm_storeu` support unaligned accesses.
+                // SAFETY: the x86 backend requires SSSE3.
                 #[expect(unsafe_code)]
-                let out = unsafe {
-                    let a_vec = x86::_mm_loadu_si128(a.as_ptr().cast::<x86::__m128i>());
-                    let mask_vec = x86::_mm_loadu_si128(mask.as_ptr().cast::<x86::__m128i>());
-                    let result = x86::_mm_shuffle_epi8(a_vec, mask_vec);
-                    let mut out = [0u8; 16];
-                    x86::_mm_storeu_si128(out.as_mut_ptr().cast::<x86::__m128i>(), result);
-                    out
-                };
-                Self(out)
+                unsafe {
+                    // PSHUFB already zeros indices 128..=255. Mark 16..=127 as well.
+                    let indices = s.to_native();
+                    let invalid = x86::_mm_cmpgt_epi8(indices, x86::_mm_set1_epi8(15));
+                    Self::from_native(x86::_mm_shuffle_epi8(self.to_native(), x86::_mm_or_si128(indices, invalid)))
+                }
             }
+            neon => { native_binop!(neon::vqtbl1q_u8, self, s) }
             generic => {
-                let a = self.0;
-                let idx = s.0;
+                let table = [self.0, [0; 16]];
+                let table = table.as_flattened();
                 let mut out = [0u8; 16];
-                // Keep this as a manual loop: array::from_fn generates worse x86 asm here.
-                for i in 0..16 {
-                    let j = idx[i];
-                    let lane = a[(j & 0x0f) as usize];
-                    out[i] = if j < 16 { lane } else { 0 };
+                for (out, index) in out.iter_mut().zip(s.0) {
+                    *out = table[usize::from(index.min(16))];
                 }
                 Self(out)
             }
@@ -239,44 +230,75 @@ impl Value128 {
     #[doc(alias = "i8x16.shuffle")]
     pub(crate) fn i8x16_shuffle(a: Self, b: Self, idx: Self) -> Self {
         simd_impl! {
+            wasm => {
+                let indices = wasm::v128_and(idx.to_wasm_v128(), wasm::u8x16_splat(31));
+                let from_a = wasm::i8x16_swizzle(a.to_wasm_v128(), indices);
+                let from_b = wasm::i8x16_swizzle(b.to_wasm_v128(), wasm::i8x16_sub(indices, wasm::u8x16_splat(16)));
+                Self::from_wasm_v128(wasm::v128_or(from_a, from_b))
+            }
             x86 => {
-                let idx = idx.0;
-                let mask_a = idx.map(|j| {
-                    let j = j & 31;
-                    if j < 16 { j } else { 0x80 }
-                });
-                let mask_b = idx.map(|j| {
-                    let j = j & 31;
-                    if j < 16 { 0x80 } else { j & 0x0f }
-                });
-
-                // SAFETY: all inputs are valid 16-byte buffers, and `_mm_loadu/_mm_storeu` support unaligned accesses.
+                // SAFETY: the x86 backend requires SSSE3 and SSE4.1.
                 #[expect(unsafe_code)]
-                let out = unsafe {
-                    let a_vec = x86::_mm_loadu_si128(a.0.as_ptr().cast::<x86::__m128i>());
-                    let b_vec = x86::_mm_loadu_si128(b.0.as_ptr().cast::<x86::__m128i>());
-                    let mask_a_vec = x86::_mm_loadu_si128(mask_a.as_ptr().cast::<x86::__m128i>());
-                    let mask_b_vec = x86::_mm_loadu_si128(mask_b.as_ptr().cast::<x86::__m128i>());
-                    let a_part = x86::_mm_shuffle_epi8(a_vec, mask_a_vec);
-                    let b_part = x86::_mm_shuffle_epi8(b_vec, mask_b_vec);
-                    let result = x86::_mm_or_si128(a_part, b_part);
-                    let mut out = [0u8; 16];
-                    x86::_mm_storeu_si128(out.as_mut_ptr().cast::<x86::__m128i>(), result);
-                    out
-                };
-                Self(out)
+                unsafe {
+                    let indices = idx.to_native();
+                    let lanes = x86::_mm_and_si128(indices, x86::_mm_set1_epi8(15));
+                    let from_a = x86::_mm_shuffle_epi8(a.to_native(), lanes);
+                    let from_b = x86::_mm_shuffle_epi8(b.to_native(), lanes);
+                    // Blend tests only the high bit of each byte, which now comes from bit 4.
+                    Self::from_native(x86::_mm_blendv_epi8(from_a, from_b, x86::_mm_slli_epi16::<3>(indices)))
+                }
+            }
+            neon => {
+                // SAFETY: the NEON backend requires the NEON target feature.
+                #[expect(unsafe_code)]
+                unsafe {
+                    let table = neon::uint8x16x2_t(a.to_native(), b.to_native());
+                    let indices = neon::vandq_u8(idx.to_native(), neon::vdupq_n_u8(31));
+                    Self::from_native(neon::vqtbl2q_u8(table, indices))
+                }
             }
             generic => {
-                let a_bytes = a.0;
-                let b_bytes = b.0;
-                let idx = idx.0;
+                let table = [a.0, b.0];
+                let table = table.as_flattened();
                 let mut out = [0u8; 16];
-                // Keep this as a manual loop: array::from_fn generates worse x86 asm here.
-                for i in 0..16 {
-                    let j = idx[i] & 31;
-                    out[i] = if j < 16 { a_bytes[j as usize] } else { b_bytes[(j & 0x0f) as usize] };
+                for (out, index) in out.iter_mut().zip(idx.0) {
+                    *out = table[usize::from(index & 31)];
                 }
                 Self(out)
+            }
+        }
+    }
+
+    pub(crate) fn i32x4_shuffle(self, rhs: Self, lanes: [u8; 4]) -> Self {
+        simd_impl! {
+            x86 => {
+                // SAFETY: the x86 backend requires AVX2. The permutation uses the low three bits of each index.
+                #[expect(unsafe_code)]
+                unsafe {
+                    let table = x86::_mm256_set_m128i(rhs.to_native(), self.to_native());
+                    let indices = x86::_mm_cvtepu8_epi32(x86::_mm_cvtsi32_si128(i32::from_le_bytes(lanes)));
+                    let result = x86::_mm256_permutevar8x32_epi32(table, x86::_mm256_castsi128_si256(indices));
+                    Self::from_native(x86::_mm256_castsi256_si128(result))
+                }
+            }
+            generic => {
+                let table = [self.as_u32x4(), rhs.as_u32x4()];
+                let table = table.as_flattened();
+                Self::from_u32x4(lanes.map(|lane| table[usize::from(lane & 7)]))
+            }
+        }
+    }
+
+    pub(crate) fn i64x2_shuffle(self, rhs: Self, lanes: [u8; 2]) -> Self {
+        simd_impl! {
+            x86 => {
+                let [low, high] = lanes.map(|lane| lane.wrapping_mul(2));
+                self.i32x4_shuffle(rhs, [low, low | 1, high, high | 1])
+            }
+            generic => {
+                let table = [self.as_u64x2(), rhs.as_u64x2()];
+                let table = table.as_flattened();
+                Self::from_u64x2(lanes.map(|lane| table[usize::from(lane & 3)]))
             }
         }
     }

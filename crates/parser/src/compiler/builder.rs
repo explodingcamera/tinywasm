@@ -1228,8 +1228,30 @@ impl wasmparser::VisitSimdOperator<'_> for FunctionBuilder<'_> {
     }
 
     fn visit_i8x16_shuffle(&mut self, lanes: [u8; 16]) -> Result<()> {
+        let inputs = &[ValueLane::S128, ValueLane::S128];
+        let outputs = &[ValueLane::S128];
+        if self.emitter.optimizations_enabled() {
+            let mut words = [0; 4];
+            let whole_words = words.iter_mut().zip(lanes.as_chunks::<4>().0).all(|(word, &[start, b, c, d])| {
+                if start >= 32 || start % 4 != 0 || [b, c, d] != [start + 1, start + 2, start + 3] {
+                    return false;
+                }
+                *word = start / 4;
+                true
+            });
+            if whole_words {
+                let [a, b, c, d] = words;
+                // An aligned pair of consecutive 32-bit lanes is one 64-bit lane.
+                let instruction = if a % 2 == 0 && b == a + 1 && c % 2 == 0 && d == c + 1 {
+                    Instruction::I64x2Shuffle([a / 2, c / 2])
+                } else {
+                    Instruction::I32x4Shuffle(words)
+                };
+                return self.emit(inputs, outputs, instruction);
+            }
+        }
         let index = self.push128(Operand128::<[u8; 16]>::new(lanes))?;
-        self.emit(&[ValueLane::S128, ValueLane::S128], &[ValueLane::S128], Instruction::I8x16Shuffle(index))
+        self.emit(inputs, outputs, Instruction::I8x16Shuffle(index))
     }
 
     fn visit_v128_const(&mut self, value: wasmparser::V128) -> Result<()> {

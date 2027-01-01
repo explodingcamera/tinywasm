@@ -821,6 +821,8 @@ define_instructions! {
     // > Specialized SIMD instructions
     // Rotates each i64 lane of the vector stack top, the count is masked to 63.
     I64x2RotlConst(u8) => [S128 -> S128],
+    I32x4Shuffle([u8; 4]) => [S128 -> S128],
+    I64x2Shuffle([u8; 2]) => [S128 -> S128],
 
     // > Lowering-only instructions
     Checkpoint,
