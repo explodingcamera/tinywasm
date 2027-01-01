@@ -1,5 +1,5 @@
 use tinywasm::{Imports, ModuleInstance, Store};
-use tinywasm_wasi::p1::{WasiCtx, imports, register};
+use tinywasm_wasi::p1::{DirAccess, WasiCtx, imports, register};
 
 struct TempDir(std::path::PathBuf);
 
@@ -182,6 +182,32 @@ fn uses_preopened_files_and_enforces_descriptor_rights() -> tinywasm::Result<()>
     let mut store = Store::default().with_state(wasi);
     let instance = ModuleInstance::instantiate(&mut store, &rights_module, Some(&imports()))?;
     assert_eq!(instance.func::<(), i32>(&store, "run")?.call(&mut store, ())?, 76);
+    Ok(())
+}
+
+#[test]
+fn read_only_preopen_denies_writes() -> tinywasm::Result<()> {
+    let temp = TempDir::new("read-only-preopen");
+    let path = temp.0.join("file");
+    std::fs::write(&path, b"hello").unwrap();
+    let module = module(
+        r#"(module
+            (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 16) "file")
+            (func (export "open") (param $flags i32) (param $rights i64) (result i32)
+                i32.const 3 i32.const 0 i32.const 16 i32.const 4 local.get $flags
+                local.get $rights i64.const 0 i32.const 0 i32.const 0 call $open))"#,
+    );
+    let wasi = WasiCtx::new().preopen_dir_with_access(&temp.0, "/", DirAccess::ReadOnly).unwrap();
+    let mut store = Store::default().with_state(wasi);
+    let instance = ModuleInstance::instantiate(&mut store, &module, Some(&imports()))?;
+    let open = instance.func::<(i32, i64), i32>(&store, "open")?;
+    assert_eq!(open.call(&mut store, (0, 2))?, 0); // FD_READ
+    assert_eq!(open.call(&mut store, (0, 64))?, 76); // FD_WRITE
+    assert_eq!(open.call(&mut store, (1, 2))?, 76); // CREAT with FD_READ
+    assert_eq!(open.call(&mut store, (8, 2))?, 76); // TRUNC with FD_READ
+    assert_eq!(std::fs::read(path).unwrap(), b"hello");
     Ok(())
 }
 

@@ -51,6 +51,15 @@ impl Descriptor {
     }
 }
 
+/// Filesystem access granted under a preopened directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirAccess {
+    /// Allow reading files and directories.
+    ReadOnly,
+    /// Allow reading and modifying files and directories.
+    ReadWrite,
+}
+
 /// Configures the host resources available to a WASI Preview 1 command.
 pub struct WasiCtx {
     pub(super) args: Vec<Vec<u8>>,
@@ -134,21 +143,44 @@ impl WasiCtx {
         self.inherit_stdin().inherit_stdout().inherit_stderr()
     }
 
-    /// Adds a capability directory and returns it as a guest preopen at fd 3 or above.
-    pub fn preopen_dir(
+    /// Adds a read-write directory as a guest preopen at fd 3 or above.
+    pub fn preopen_dir(self, host_path: impl AsRef<Path>, guest_path: impl AsRef<[u8]>) -> Result<Self, WasiCtxError> {
+        self.preopen_dir_with_access(host_path, guest_path, DirAccess::ReadWrite)
+    }
+
+    /// Adds a directory preopen with the specified access.
+    pub fn preopen_dir_with_access(
         mut self,
         host_path: impl AsRef<Path>,
         guest_path: impl AsRef<[u8]>,
+        access: DirAccess,
     ) -> Result<Self, WasiCtxError> {
         let guest_path = validate_bytes(guest_path.as_ref().to_vec())?;
         if guest_path.is_empty() {
             return Err(WasiCtxError::InvalidPreopenPath);
         }
         let dir = Dir::open_ambient_dir(host_path, ambient_authority()).map_err(WasiCtxError::Io)?;
+        let (directory_rights, file_rights) = match access {
+            DirAccess::ReadOnly => (
+                RIGHT_PATH_OPEN
+                    | RIGHT_FD_READDIR
+                    | RIGHT_PATH_READLINK
+                    | RIGHT_PATH_FILESTAT_GET
+                    | RIGHT_FD_FILESTAT_GET,
+                RIGHT_FD_READ
+                    | RIGHT_FD_SEEK
+                    | RIGHT_FD_TELL
+                    | RIGHT_FD_ADVISE
+                    | RIGHT_FD_FDSTAT_SET_FLAGS
+                    | RIGHT_FD_FILESTAT_GET
+                    | RIGHT_POLL_FD_READWRITE,
+            ),
+            DirAccess::ReadWrite => (DIRECTORY_RIGHTS, FILE_RIGHTS),
+        };
         self.insert_descriptor(Descriptor {
             resource: Resource::Directory(dir),
-            rights: DIRECTORY_RIGHTS,
-            inheriting_rights: DIRECTORY_RIGHTS | FILE_RIGHTS,
+            rights: directory_rights,
+            inheriting_rights: directory_rights | file_rights,
             flags: 0,
             preopen_path: Some(guest_path),
         })

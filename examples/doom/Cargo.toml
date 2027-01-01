@@ -5,19 +5,13 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
+dirs = "7.0.0"
 log = "0.4"
 pretty_env_logger = "0.6"
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 softbuffer = "0.4"
-tinywasm = { path = "../../crates/tinywasm", features = [
-  "archive",
-  "canonicalize-nans",
-  "debug",
-  "log",
-  "parallel-parser",
-  "parser",
-  "state",
-  "std",
-] }
+tinywasm = { path = "../../crates/tinywasm", features = ["canonicalize-nans", "log"] }
+tinywasm-wasi = { version = "0.12.0-beta.2", path = "../../crates/wasi" }
 winit = "0.30"
 
 # treat this as an independent package

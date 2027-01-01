@@ -1,10 +1,12 @@
+mod audio;
 mod runtime;
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use runtime::{Runtime, SCREEN_HEIGHT, SCREEN_WIDTH};
 use softbuffer::{Context as SoftbufferContext, Surface};
 use winit::application::ApplicationHandler;
@@ -14,47 +16,56 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowLevel};
 
-const GUEST_MODULE: &str = "examples/doom/out/puredoom.wasm";
+const DEFAULT_IWAD: &str = "doom1.wad";
+const DEFAULT_SOUNDFONT: &str = "gm.sf2";
 const DEFAULT_TITLE: &str = "tinywasm doom";
+const TICK_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 fn main() -> Result<()> {
     pretty_env_logger::init();
 
-    let wad_path = std::env::args().nth(1).map(PathBuf::from).context("usage: cargo run -p tinywasm-doom -- <wad>")?;
-    if !wad_path.exists() {
-        bail!("WAD not found: {}", wad_path.display());
-    }
-
-    let guest_path = Path::new(GUEST_MODULE);
-    if !guest_path.exists() {
-        bail!("guest module missing: {}. Run ./examples/doom/build.sh first", guest_path.display());
+    let mut args = std::env::args_os().skip(1);
+    let wad_path = args.next().map(PathBuf::from);
+    let default_soundfont = Path::new(DEFAULT_SOUNDFONT);
+    let soundfont =
+        args.next().map(PathBuf::from).or_else(|| default_soundfont.is_file().then(|| default_soundfont.to_path_buf()));
+    anyhow::ensure!(args.next().is_none(), "usage: cargo doom [iwad] [soundfont.sf2]");
+    let wad_path = wad_path.unwrap_or_else(|| {
+        let default_path = PathBuf::from(DEFAULT_IWAD);
+        if default_path.is_file() {
+            return default_path;
+        }
+        std::fs::read_dir(".")
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().eq_ignore_ascii_case(DEFAULT_IWAD))
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .min()
+            .unwrap_or(default_path)
+    });
+    if !wad_path.is_file() {
+        bail!(
+            "WAD is missing or not a regular file: {}. Run cargo doom <path/to/iwad> or put your IWAD at {DEFAULT_IWAD}",
+            wad_path.display()
+        );
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = DoomApp::new(wad_path, guest_path.to_path_buf())?;
+    let mut app = DoomApp { runtime: Runtime::new(&wad_path, soundfont.as_deref())?, surface: None };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
 struct DoomApp {
     runtime: Runtime,
-    window: Option<Rc<Window>>,
-    softbuffer_context: Option<SoftbufferContext<Rc<Window>>>,
-    softbuffer_surface: Option<Surface<Rc<Window>, Rc<Window>>>,
+    surface: Option<Surface<Rc<Window>, Rc<Window>>>,
 }
 
 impl DoomApp {
-    fn new(wad_path: PathBuf, guest_path: PathBuf) -> Result<Self> {
-        Ok(Self {
-            runtime: Runtime::new(wad_path, guest_path)?,
-            window: None,
-            softbuffer_context: None,
-            softbuffer_surface: None,
-        })
-    }
-
     fn present(&mut self) -> Result<()> {
-        let Some(surface) = self.softbuffer_surface.as_mut() else {
+        let Some(surface) = self.surface.as_mut() else {
             return Ok(());
         };
 
@@ -70,8 +81,6 @@ impl DoomApp {
 
 impl ApplicationHandler for DoomApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Poll);
-
         let size = LogicalSize::new((SCREEN_WIDTH * 2) as f64, (SCREEN_HEIGHT * 2) as f64);
 
         let attributes = WindowAttributes::default()
@@ -84,29 +93,28 @@ impl ApplicationHandler for DoomApp {
         let context = SoftbufferContext::new(window.clone()).expect("create softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("create softbuffer surface");
 
-        self.softbuffer_context = Some(context);
-        self.softbuffer_surface = Some(surface);
-        self.window = Some(window.clone());
+        self.surface = Some(surface);
         window.set_cursor_visible(false);
         window.request_redraw();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: winit::window::WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if let Err(err) = self.runtime.quit() {
+                    log::error!("doom quit failed: {err:?}");
+                }
+                event_loop.exit();
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(err) = self.present() {
                     log::error!("present failed: {err:?}");
                     event_loop.exit();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let Some(key) = doom_key(&event.physical_key) {
-                    let result = if matches!(event.state, ElementState::Pressed) {
-                        self.runtime.key_down(i32::from(key))
-                    } else {
-                        self.runtime.key_up(i32::from(key))
-                    };
+                    let result = self.runtime.key(key, event.state == ElementState::Pressed);
 
                     if let Err(err) = result {
                         log::error!("keyboard event failed: {err:?}");
@@ -119,19 +127,26 @@ impl ApplicationHandler for DoomApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Err(err) = self.runtime.tick() {
-            log::error!("doom tick failed: {err:?}");
+        if event_loop.exiting() {
+            return;
+        }
+        let frame_ready = match self.runtime.tick() {
+            Ok(frame_ready) => frame_ready,
+            Err(err) => {
+                log::error!("doom tick failed: {err:?}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        if self.runtime.exit_status().is_some() {
             event_loop.exit();
             return;
         }
-
-        if let Some(window) = &self.window {
-            window.request_redraw();
+        if frame_ready && let Some(surface) = &self.surface {
+            surface.window().request_redraw();
         }
-
-        if self.runtime.exited() {
-            event_loop.exit();
-        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + TICK_POLL_INTERVAL));
     }
 }
 
@@ -143,10 +158,14 @@ fn doom_key(key: &PhysicalKey) -> Option<u8> {
         PhysicalKey::Code(KeyCode::ArrowRight) => 0xae,
         PhysicalKey::Code(KeyCode::ArrowUp) => 0xad,
         PhysicalKey::Code(KeyCode::ArrowDown) => 0xaf,
-        PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight) => 0x80 + 0x1d,
+        PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight) => 0xa3,
         PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => 0xb6,
         PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight) => 0xb8,
-        PhysicalKey::Code(KeyCode::Space) => b' ',
+        PhysicalKey::Code(KeyCode::Space) => 0xa2,
+        PhysicalKey::Code(KeyCode::Tab) => b'\t',
+        PhysicalKey::Code(KeyCode::Backspace) => 0x7f,
+        PhysicalKey::Code(KeyCode::Pause) => 0xff,
+        PhysicalKey::Code(KeyCode::F1) => 0x80 + 0x3b,
         PhysicalKey::Code(KeyCode::F2) => 0x80 + 0x3c,
         PhysicalKey::Code(KeyCode::F3) => 0x80 + 0x3d,
         PhysicalKey::Code(KeyCode::F4) => 0x80 + 0x3e,
@@ -157,6 +176,7 @@ fn doom_key(key: &PhysicalKey) -> Option<u8> {
         PhysicalKey::Code(KeyCode::F9) => 0x80 + 0x43,
         PhysicalKey::Code(KeyCode::F10) => 0x80 + 0x44,
         PhysicalKey::Code(KeyCode::F11) => 0x80 + 0x57,
+        PhysicalKey::Code(KeyCode::F12) => 0x80 + 0x58,
         PhysicalKey::Code(KeyCode::Equal) => b'=',
         PhysicalKey::Code(KeyCode::Minus) => b'-',
         PhysicalKey::Code(KeyCode::KeyA) => b'a',

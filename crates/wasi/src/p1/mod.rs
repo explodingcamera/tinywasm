@@ -5,7 +5,7 @@ mod ctx;
 mod imports;
 mod memory;
 
-pub use ctx::{WasiCtx, WasiCtxError};
+pub use ctx::{DirAccess, WasiCtx, WasiCtxError};
 
 use tinywasm::Imports;
 
