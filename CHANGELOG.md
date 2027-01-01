@@ -31,6 +31,10 @@ This release introduces accumulator registers and improves both instruction disp
 - Added nightly float intrinsics and portable Wasm math for `no_std`, removing the `libm` dependency.
 - Added automatic WASI Preview 1 support to the CLI, with `--dir` for directory access and `--env` for guest environment variables.
 
+### Changed
+
+- Skip unused 64-bit and 128-bit value-stack lane reservations at function entry.
+
 ### Fixed
 
 - Fix a panic when resuming at a label that directly follows a call with a dropped result.
